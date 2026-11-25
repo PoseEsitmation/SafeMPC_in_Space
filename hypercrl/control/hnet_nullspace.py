@@ -28,14 +28,25 @@ project's policy hypernetwork (te_dim 10 -> two 128-unit layers -> heads) two
 protected tasks occupy rank <= 2 of 11 / 129 / 129 dimensions, so there is
 ample room.  :func:`free_direction_fraction` reports when that stops being true.
 
-Two implementation points that are easy to get wrong
-----------------------------------------------------
+Three implementation points that are easy to get wrong
+------------------------------------------------------
 * The projection applies to the optimiser **update**, after Adam, not to the
   gradient.  Adam's per-coordinate rescaling would move a projected gradient
   straight back out of the free subspace.
+* Project the **cumulative** deviation from theta at the task boundary, not each
+  step's increment.  The two are identical in exact arithmetic (projection is
+  linear) but not in float32: projecting increments leaves an O(eps) residual
+  along the protected span every step, and those residuals random-walk.  Measured
+  at the real 26M-parameter scale, incremental drift in the protected task's
+  generated weights grows 3.6e-7 (30 steps) -> 1.8e-6 (300) -> 2.9e-6 (1000),
+  while the cumulative form stays flat at ~3e-7 and is also slightly faster.
 * The bases stay valid for the whole task.  They are a function of theta and the
   protected embeddings, and the projection is exactly what keeps those
   activations fixed, so they are built once at the task boundary.
+
+Retention is therefore exact to float32, not exact in principle: expect ~3e-7 on
+the protected tasks' generated weights, against 3.7e-1 for the beta=0.05
+regulariser on the same toy problem.
 
 Assumes the unchunked :class:`~hypercrl.hypercl.hyper_model.HyperNetwork`:
 bias terms on, no dropout, no batchnorm in the hypernet trunk, and a single task

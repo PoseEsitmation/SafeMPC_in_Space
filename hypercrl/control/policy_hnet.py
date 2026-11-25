@@ -153,10 +153,12 @@ class _RegularisedStep:
     step() the task gradients are in place; the regulariser's are added on top,
     the total is clipped again, then the real optimiser steps.
 
-    In ``nullspace`` mode there is no regulariser at all.  Instead the update is
-    projected off the protected tasks' span **after** the real optimiser has
-    stepped, because Adam's per-coordinate rescaling would move a projected
-    gradient back out of the free subspace (see hnet_nullspace).
+    In ``nullspace`` mode there is no regulariser at all.  Instead theta's
+    **cumulative** deviation from the task boundary is projected off the
+    protected tasks' span after the real optimiser has stepped — after, because
+    Adam's per-coordinate rescaling would move a projected gradient back out of
+    the free subspace, and cumulative because projecting per-step increments
+    lets float32 residuals random-walk out of it (see hnet_nullspace).
     """
 
     def __init__(self, trainer: "HnetPolicyTrainer", optimizer) -> None:
@@ -176,17 +178,15 @@ class _RegularisedStep:
             (beta * reg).backward()
             torch.nn.utils.clip_grad_norm_(t.policy.parameters(), 0.5)
             t._log_reg(reg.item(), beta)
-        if t._bases is None:
-            self.optimizer.step()
-            return
-        theta = list(t.policy.hnet.theta)
-        before = [p.detach().clone() for p in theta]
         self.optimizer.step()
+        if t._bases is None:
+            return
         with torch.no_grad():
-            deltas = [p.detach() - b for p, b in zip(theta, before)]
+            theta = list(t.policy.hnet.theta)
+            deltas = [p.detach() - a for p, a in zip(theta, t._anchor)]
             nsp.project_updates_(deltas, t._bases)
-            for p, b, d in zip(theta, before, deltas):
-                p.copy_(b + d)
+            for p, a, d in zip(theta, t._anchor, deltas):
+                p.copy_(a + d)
         t._log_nullspace()
 
 
@@ -221,6 +221,7 @@ class HnetPolicyTrainer(PolicyTrainer):
         self.reg_ctrl = None
         self._targets = None
         self._bases = None        # null-space mode only; see hnet_nullspace
+        self._anchor = None       # theta at the task boundary (null-space mode)
         if mode == "nullspace" and self.policy.emb_init != "random":
             # A copied embedding leaves the new task zero free theta capacity.
             logging.getLogger(__name__).warning(
@@ -263,6 +264,10 @@ class HnetPolicyTrainer(PolicyTrainer):
         # projection is what holds those fixed, so building once per task is exact.
         self._bases = (nsp.build_nullspace_bases(hnet, range(task_id))
                        if nullspace and task_id > 0 else None)
+        # theta at the task boundary: the projection is applied to the deviation
+        # from here, so float32 residuals cannot accumulate (see hnet_nullspace).
+        self._anchor = ([t.detach().clone() for t in hnet.theta]
+                        if self._bases is not None else None)
 
     def train(self, dataset, writer=None, sample_weights=None, task_id=0) -> float:
         if self.optimizer is None:

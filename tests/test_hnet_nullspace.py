@@ -377,3 +377,43 @@ def test_nullspace_still_fits_the_conflicting_task():
     _, off_fit = _drift_through_the_real_trainer("off")
     # "off" is the plasticity ceiling: nothing constrains it at all.
     assert ns_fit < 4.0 * off_fit + 0.05, f"nullspace fit {ns_fit:.4f} vs free {off_fit:.4f}"
+
+
+def test_anchor_is_taken_at_the_task_boundary():
+    t = _trainer("nullspace")
+    t.begin_task(0)
+    assert t._anchor is None, "no anchor needed while nothing is protected"
+    t.begin_task(1)
+    assert t._anchor is not None and len(t._anchor) == len(t.policy.hnet.theta)
+    for a, p in zip(t._anchor, t.policy.hnet.theta):
+        assert torch.equal(a, p.detach()), "anchor must be theta as it is at the boundary"
+    assert all(not a.requires_grad for a in t._anchor)
+
+
+def test_drift_does_not_grow_with_step_count():
+    """The reason the projection targets the cumulative deviation.
+
+    Projecting per-step increments leaves an O(eps) residual along the protected
+    span each step and those random-walk; projecting the deviation from the
+    task-start theta does not accumulate.  At the real 26M-parameter scale the
+    incremental form grew 3.6e-7 -> 2.9e-6 over 30 -> 1000 steps.
+    """
+    from torch.utils.data import TensorDataset
+
+    def drift(iters):
+        t = _trainer("nullspace", iters=iters)
+        t.begin_task(0)
+        x = torch.randn(256, 6)
+        ds, w = t._make_policy_train_set(TensorDataset(x, x[:, :3], x), None, 0)
+        t.train(ds, sample_weights=w, task_id=0)
+        target0 = _gen(t.policy, 0)
+        t.begin_task(1)
+        ds, w = t._make_policy_train_set(TensorDataset(x, -x[:, :3], x), None, 1)
+        t.train(ds, sample_weights=w, task_id=1)
+        return max(float((a - b).abs().max())
+                   for a, b in zip(_gen(t.policy, 0), target0))
+
+    short, long = drift(20), drift(400)
+    assert long < 20 * max(short, 1e-9), \
+        f"drift grew with steps: {short:.3e} (20 iters) -> {long:.3e} (400 iters)"
+    assert long < 1e-4, f"absolute drift {long:.3e} too large"
