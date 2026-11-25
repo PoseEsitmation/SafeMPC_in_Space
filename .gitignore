@@ -11,3 +11,6 @@ MUJOCO_LOG.txt
 *.log
 replay/
 renders/spaceEnv
+
+# HuggingFace cache (bert-base-uncased, ~421MB) — re-downloaded on demand
+assets/hf/

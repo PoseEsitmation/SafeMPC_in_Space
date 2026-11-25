@@ -27,13 +27,23 @@ Regulariser strength is chosen by ``policy_reg_mode``:
     state, which pinned theta and left only the task embedding free to move.
   * ``"off"``     no protection (the phnet_unprot ablation); also what
     ``--policy-reg-share 0`` selects, whatever the mode.
+  * ``"nullspace"`` no regulariser at all: the optimiser update is projected off
+    the span the earlier tasks' embeddings feed each hypernet layer, which leaves
+    their generated weights bit-exact while the new task keeps every orthogonal
+    direction at full learning rate.  Ported from HyperCEZ; see
+    :mod:`hypercrl.control.hnet_nullspace` for why the beta modes cannot work —
+    cl_c12 showed beta is a switch between forgetting and not learning, with a
+    dead zone at beta=1 that does neither.
 """
 from __future__ import annotations
+
+import logging
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hypercrl.control import hnet_nullspace as nsp
 from hypercrl.control.policy_net import PolicyNet, PolicyTrainer
 from hypercrl.hypercl import HyperNetwork
 from hypercrl.hypercl.utils import hnet_regularizer as hreg
@@ -52,11 +62,14 @@ class HnetPolicy(nn.Module):
     def __init__(self, state_dim: int, action_dim: int, n_tasks: int,
                  hidden_dims: tuple = (256, 256, 256, 256),
                  hnet_arch: tuple = (128, 128), te_dim: int = 10,
-                 temb_std: float = 1.0) -> None:
+                 temb_std: float = 1.0, emb_init: str = "copy") -> None:
         super().__init__()
         self.n_tasks = n_tasks
         self.action_dim = action_dim
         self.temb_std = temb_std
+        if emb_init not in ("copy", "random"):
+            raise ValueError(f"emb_init must be copy/random, got {emb_init!r}")
+        self.emb_init = emb_init
         dims = [state_dim, *hidden_dims, action_dim]
         shapes = []
         for d_in, d_out in zip(dims[:-1], dims[1:]):
@@ -76,17 +89,26 @@ class HnetPolicy(nn.Module):
         return self.hnet._num_tasks
 
     def add_task(self, task_id: int) -> None:
-        """New embedding for task_id, started from the previous task's.
+        """New embedding for task_id.
 
-        Copying makes the new task start from the last skill instead of a
-        random network; the old embedding itself stays untouched.
+        ``emb_init="copy"`` starts it from the previous task's, so the new task
+        begins at the last skill instead of a random network; the old embedding
+        itself stays untouched.
+
+        ``emb_init="random"`` keeps the freshly drawn embedding.  This is
+        **required** by ``policy_reg_mode="nullspace"``: a copied embedding is
+        identical to the protected one, so the new task's hypernet activations
+        coincide with the protected task's and lie entirely inside its protected
+        span — the projection then removes every theta update and the free
+        direction fraction is 0.000 (measured), leaving only the embedding able
+        to move.  With a fresh embedding it is ~0.73.
         """
         if task_id < self.hnet._num_tasks:
             return
         self.hnet.add_task(task_id, self.temb_std)
         emb = self.hnet.get_task_emb(task_id)
         emb.data = emb.data.to(next(iter(self.hnet.theta)).device)
-        if task_id > 0:
+        if task_id > 0 and self.emb_init == "copy":
             with torch.no_grad():
                 emb.copy_(self.hnet.get_task_emb(task_id - 1))
 
@@ -125,11 +147,16 @@ class _FixedBeta:
 
 
 class _RegularisedStep:
-    """Optimiser wrapper: adds the hypernetwork output regulariser at step().
+    """Optimiser wrapper: adds the output regulariser, or projects the update.
 
     PolicyTrainer.train() runs zero_grad → loss.backward → clip → step.  At
     step() the task gradients are in place; the regulariser's are added on top,
     the total is clipped again, then the real optimiser steps.
+
+    In ``nullspace`` mode there is no regulariser at all.  Instead the update is
+    projected off the protected tasks' span **after** the real optimiser has
+    stepped, because Adam's per-coordinate rescaling would move a projected
+    gradient back out of the free subspace (see hnet_nullspace).
     """
 
     def __init__(self, trainer: "HnetPolicyTrainer", optimizer) -> None:
@@ -149,7 +176,18 @@ class _RegularisedStep:
             (beta * reg).backward()
             torch.nn.utils.clip_grad_norm_(t.policy.parameters(), 0.5)
             t._log_reg(reg.item(), beta)
+        if t._bases is None:
+            self.optimizer.step()
+            return
+        theta = list(t.policy.hnet.theta)
+        before = [p.detach().clone() for p in theta]
         self.optimizer.step()
+        with torch.no_grad():
+            deltas = [p.detach() - b for p, b in zip(theta, before)]
+            nsp.project_updates_(deltas, t._bases)
+            for p, b, d in zip(theta, before, deltas):
+                p.copy_(b + d)
+        t._log_nullspace()
 
 
 class HnetPolicyTrainer(PolicyTrainer):
@@ -174,13 +212,22 @@ class HnetPolicyTrainer(PolicyTrainer):
         mode = getattr(hparams, "policy_reg_mode", None) or "fixed"
         if not share:        # --policy-reg-share 0 keeps meaning "no protection"
             mode = "off"
-        if mode not in ("fixed", "share", "off"):
-            raise ValueError(f"policy_reg_mode must be fixed/share/off, got {mode!r}")
+        if mode not in ("fixed", "share", "off", "nullspace"):
+            raise ValueError(
+                f"policy_reg_mode must be fixed/share/off/nullspace, got {mode!r}")
         self.reg_mode = mode
         self.reg_share = share
         self.reg_beta_init = getattr(hparams, "policy_hnet_beta", 0.05)
         self.reg_ctrl = None
         self._targets = None
+        self._bases = None        # null-space mode only; see hnet_nullspace
+        if mode == "nullspace" and self.policy.emb_init != "random":
+            # A copied embedding leaves the new task zero free theta capacity.
+            logging.getLogger(__name__).warning(
+                "policy_reg_mode=nullspace forces emb_init='random' (was %r): a "
+                "copied embedding sits inside the protected span, so every theta "
+                "update would be projected away.", self.policy.emb_init)
+            self.policy.emb_init = "random"
         self._task_id = 0
         self._phase_loss = None   # mean task loss of the last train() phase
         self._writer = None
@@ -196,17 +243,26 @@ class HnetPolicyTrainer(PolicyTrainer):
 
         hnet = self.policy.hnet
         self._task_id = task_id
-        self._targets = hreg.get_current_targets(task_id, hnet) if task_id > 0 else None
+        nullspace = self.reg_mode == "nullspace"
+        # Null-space mode protects exactly, so it needs no output targets.
+        self._targets = (None if nullspace or task_id == 0
+                         else hreg.get_current_targets(task_id, hnet))
         self.policy.add_task(task_id)
         self.optimizer = _RegularisedStep(
             self, torch.optim.Adam(list(hnet.theta) + [hnet.get_task_emb(task_id)], lr=self.lr))
         if task_id == 0 or self.reg_mode == "off":
+            self.reg_ctrl = None
+        elif nullspace:
             self.reg_ctrl = None
         elif self.reg_mode == "share":
             self.reg_ctrl = RegShareBeta(self.reg_share, self.reg_beta_init,
                                          name="policy hnet")
         else:
             self.reg_ctrl = _FixedBeta(self.reg_beta_init)
+        # Bases are a function of theta and the protected embeddings, and the
+        # projection is what holds those fixed, so building once per task is exact.
+        self._bases = (nsp.build_nullspace_bases(hnet, range(task_id))
+                       if nullspace and task_id > 0 else None)
 
     def train(self, dataset, writer=None, sample_weights=None, task_id=0) -> float:
         if self.optimizer is None:
@@ -217,6 +273,17 @@ class HnetPolicyTrainer(PolicyTrainer):
         if mean_loss:
             self._phase_loss = mean_loss    # carries into the next task's first phase
         return mean_loss
+
+    def _log_nullspace(self) -> None:
+        """Track the remaining free capacity — the cost null-space mode pays."""
+        if self._writer is None or self._bases is None or (self._step + 1) % 200:
+            return
+        self._writer.add_scalar(
+            "policy_hnet/free_direction_frac",
+            nsp.free_direction_fraction(self.policy.hnet, self._bases, self._task_id),
+            self._step + 1)
+        self._writer.add_scalar("policy_hnet/protected_rank",
+                                float(self._bases[-1].shape[0]), self._step + 1)
 
     def _log_reg(self, reg: float, beta: float) -> None:
         if self._writer is None or (self._step + 1) % 200:

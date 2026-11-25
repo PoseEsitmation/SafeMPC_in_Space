@@ -256,9 +256,10 @@ def main():
                              help="Generate the student policy's weights with its own hypernetwork (one task embedding per task)")
     run_parser.add_argument("--policy-reg-share", type=float, default=0.8, dest="policy_reg_share",
                              help="With --policy-hnet --policy-reg-mode share: the student regulariser's target share of its loss (0 = no protection, whatever the mode)")
-    run_parser.add_argument("--policy-reg-mode", choices=["fixed", "share", "off"], default="fixed",
+    run_parser.add_argument("--policy-reg-mode",
+                             choices=["fixed", "share", "off", "nullspace"], default="fixed",
                              dest="policy_reg_mode",
-                             help="With --policy-hnet: how the student regulariser is weighted. fixed = constant --policy-hnet-beta (default); share = adapt beta to --policy-reg-share (saturated beta_max in every cl_c7/c8/c9 run); off = no protection")
+                             help="With --policy-hnet: how earlier tasks are protected. fixed = constant --policy-hnet-beta (default); share = adapt beta to --policy-reg-share (saturated beta_max in every cl_c7/c8/c9 run); off = no protection; nullspace = no regulariser, project the update off the earlier tasks' span (exact retention, free plasticity; cl_c12 showed no beta gives both)")
     run_parser.add_argument("--policy-hnet-beta", type=float, default=None, dest="policy_hnet_beta",
                              help="With --policy-hnet --policy-reg-mode fixed: constant weight on the student's output regulariser (default 0.05). 0.05 learns new tasks but forgets task 0 completely (cl_c11); the saturated share controller sat near 1000 and froze the student instead (cl_c9)")
     run_parser.add_argument("--policy-hnet-lr", type=float, default=None, dest="policy_hnet_lr",

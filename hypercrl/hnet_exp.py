@@ -1133,8 +1133,11 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
     hparams.first_task_mult = first_task_mult
     hparams.policy_hnet = policy_hnet
     hparams.policy_reg_share = policy_reg_share or None
-    # One source of truth for the arm: share=0 means "off" whatever the mode asked for.
-    hparams.policy_reg_mode = policy_reg_mode if hparams.policy_reg_share else "off"
+    # One source of truth for the arm: share=0 means "off" whatever the mode asked
+    # for -- except nullspace, which ignores the share entirely (no regulariser).
+    hparams.policy_reg_mode = (
+        policy_reg_mode if (hparams.policy_reg_share or policy_reg_mode == "nullspace")
+        else "off")
     if policy_hnet_lr is not None:
         hparams.policy_hnet_lr = policy_hnet_lr
     if policy_hnet_beta is not None:
@@ -1149,7 +1152,8 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
         if policy_hnet:
             hparams.cf_condition += {"fixed": "_phnet_fixed",
                                      "share": "_phnet_share",
-                                     "off": "_phnet_unprot"}[hparams.policy_reg_mode]
+                                     "off": "_phnet_unprot",
+                                     "nullspace": "_phnet_ns"}[hparams.policy_reg_mode]
         if replay:
             hparams.cf_condition += "_replay"
             if replay_labels == "stored":

@@ -30,6 +30,8 @@ ARMS = {
     "phnet":        ["--policy-hnet"],                # student hypernetwork, fixed beta
     "phnet_share":  ["--policy-hnet", "--policy-reg-mode", "share"],  # adaptive beta (cl_c7/c8/c9; saturates)
     "phnet_unprot": ["--policy-hnet", "--policy-reg-share", "0"],  # same, regulariser off
+    # No regulariser: project the update off the earlier tasks' span (HyperCEZ).
+    "phnet_ns":     ["--policy-hnet", "--policy-reg-mode", "nullspace"],
     "gnorm":        ["--reg-grad-mode", "norm"],     # ||g_reg|| = beta*||g_task||, one run per --grad-betas
     "gproj":        ["--reg-grad-mode", "project"],  # drop g_task's component against g_reg
 }
