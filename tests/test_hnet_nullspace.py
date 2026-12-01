@@ -9,7 +9,7 @@ import torch
 
 from hypercrl.control.hnet_nullspace import (
     build_nullspace_bases, free_direction_fraction, hypernetwork_layer_inputs,
-    project_updates_,
+    project_updates_, protected_alignment_penalty,
 )
 from hypercrl.control.policy_hnet import HnetPolicy
 
@@ -286,7 +286,7 @@ def test_embedding_noise_is_rejected():
 # ---------------------------------------------------------------------------
 # Trainer integration
 # ---------------------------------------------------------------------------
-def _trainer(mode, te_dim=8, iters=5):
+def _trainer(mode, te_dim=8, iters=5, orth=0.0):
     """Same shape as tests/test_policy_hnet.py's fixture."""
     from types import SimpleNamespace
     from hypercrl.control.policy_hnet import HnetPolicyTrainer
@@ -295,7 +295,8 @@ def _trainer(mode, te_dim=8, iters=5):
                         hnet_arch=(24, 24), te_dim=te_dim)
     hp = SimpleNamespace(device="cpu", policy_train_iters=iters, policy_bs=8,
                          policy_lr=1e-3, policy_reg_share=0.8,
-                         policy_reg_mode=mode, policy_hnet_beta=0.05)
+                         policy_reg_mode=mode, policy_hnet_beta=0.05,
+                         policy_ns_orth=orth)
     return HnetPolicyTrainer(policy, hp)
 
 
@@ -332,14 +333,14 @@ def test_unknown_mode_is_rejected():
         _trainer("bogus")
 
 
-def _drift_through_the_real_trainer(mode, iters=60):
+def _drift_through_the_real_trainer(mode, iters=60, orth=0.0):
     """Train task 0, then a sign-flipped task 1; return (drift on task 0, task-1 fit).
 
     Goes through HnetPolicyTrainer.train() and the _RegularisedStep wrapper, so it
     exercises the same path a real run does.
     """
     from torch.utils.data import TensorDataset
-    t = _trainer(mode, iters=iters)
+    t = _trainer(mode, iters=iters, orth=orth)
 
     def data(sign):
         x = torch.randn(256, 6)
@@ -417,3 +418,87 @@ def test_drift_does_not_grow_with_step_count():
     assert long < 20 * max(short, 1e-9), \
         f"drift grew with steps: {short:.3e} (20 iters) -> {long:.3e} (400 iters)"
     assert long < 1e-4, f"absolute drift {long:.3e} too large"
+
+
+# ---------------------------------------------------------------------------
+# Alignment penalty (cl_c14): the fix for cl_c13's within-task capacity collapse
+# ---------------------------------------------------------------------------
+def test_alignment_penalty_is_one_minus_free_fraction_squared():
+    """The penalty must be the differentiable twin of the meter we report."""
+    p = _policy()
+    for t in range(2):
+        p.add_task(t)
+    bases = build_nullspace_bases(p.hnet, [0])
+    pen = float(protected_alignment_penalty(p.hnet, bases, 1).detach())
+    frac = free_direction_fraction(p.hnet, bases, 1)
+    assert pen == pytest.approx(1.0 - frac ** 2, abs=1e-5), f"{pen} vs {1 - frac**2}"
+
+
+def test_penalty_is_maximal_for_a_copied_embedding():
+    """A copied embedding is fully inside the protected span: penalty ~1, free ~0."""
+    torch.manual_seed(0)
+    p = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                   te_dim=8, emb_init="copy")
+    for t in range(2):
+        p.add_task(t)
+    bases = build_nullspace_bases(p.hnet, [0])
+    pen = float(protected_alignment_penalty(p.hnet, bases, 1).detach())
+    assert pen == pytest.approx(1.0, abs=1e-4), pen
+
+
+def test_penalty_has_gradient_to_the_new_embedding_and_theta():
+    p = _policy()
+    for t in range(2):
+        p.add_task(t)
+    bases = build_nullspace_bases(p.hnet, [0])
+    emb = p.hnet.get_task_emb(1)
+    protected_alignment_penalty(p.hnet, bases, 1).backward()
+    assert emb.grad is not None and float(emb.grad.abs().max()) > 0, "no grad to e_t"
+    assert any(t.grad is not None and float(t.grad.abs().max()) > 0 for t in p.hnet.theta),         "no grad to theta"
+
+
+def test_minimising_the_penalty_recovers_free_capacity():
+    """The mechanism: descending the penalty drives free_frac back toward 1."""
+    torch.manual_seed(0)
+    p = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                   te_dim=8, emb_init="copy")       # start fully collapsed
+    for t in range(2):
+        p.add_task(t)
+    bases = build_nullspace_bases(p.hnet, [0])
+    before = free_direction_fraction(p.hnet, bases, 1)
+    opt = torch.optim.Adam([p.hnet.get_task_emb(1)], lr=0.05)
+    for _ in range(200):
+        opt.zero_grad(set_to_none=True)
+        protected_alignment_penalty(p.hnet, bases, 1).backward()
+        opt.step()
+    after = free_direction_fraction(p.hnet, bases, 1)
+    assert before < 0.01, f"setup wrong: started at {before:.4f}"
+    assert after > 0.5, f"penalty did not recover capacity: {before:.4f} -> {after:.4f}"
+
+
+def test_the_penalty_does_not_break_exact_retention():
+    """Load-bearing: the new term must not cost the property that justifies the method."""
+    drift_plain, _ = _drift_through_the_real_trainer("nullspace", orth=0.0)
+    drift_orth, _ = _drift_through_the_real_trainer("nullspace", orth=1.0)
+    assert drift_orth < 1e-6, f"orth penalty broke retention: drift {drift_orth:.3e}"
+    assert drift_orth < 1e3 * max(drift_plain, 1e-12)
+
+
+def test_orth_lambda_defaults_to_zero_so_cl_c13_reproduces():
+    """An hparams object without the new field must behave exactly as cl_c13 did."""
+    from types import SimpleNamespace
+    from hypercrl.control.policy_hnet import HnetPolicyTrainer
+    hp = SimpleNamespace(device="cpu", policy_train_iters=5, policy_bs=8,
+                         policy_lr=1e-3, policy_reg_share=0.8,
+                         policy_reg_mode="nullspace", policy_hnet_beta=0.05)
+    t = HnetPolicyTrainer(_policy(), hp)            # no policy_ns_orth at all
+    assert t._orth_lambda == 0.0
+    assert t._last_orth_pen is None
+
+
+def test_penalty_is_only_applied_in_nullspace_mode():
+    """No bases means no protected span, so the term must stay off."""
+    t = _trainer("fixed", orth=1.0)
+    t.begin_task(0)
+    assert t._bases is None
+    assert t._last_orth_pen is None

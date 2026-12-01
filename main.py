@@ -69,6 +69,8 @@ def run_hnet(args):
         policy_reg_mode=getattr(args, 'policy_reg_mode', 'fixed'),
         policy_hnet_lr=getattr(args, 'policy_hnet_lr', None),
         policy_hnet_beta=getattr(args, 'policy_hnet_beta', None),
+        policy_emb_init=getattr(args, 'policy_emb_init', None),
+        policy_ns_orth=getattr(args, 'policy_ns_orth', None),
         reg_grad_mode=getattr(args, 'reg_grad_mode', None),
         reg_grad_beta=getattr(args, 'reg_grad_beta', 1.0),
     )
@@ -262,6 +264,11 @@ def main():
                              help="With --policy-hnet: how earlier tasks are protected. fixed = constant --policy-hnet-beta (default); share = adapt beta to --policy-reg-share (saturated beta_max in every cl_c7/c8/c9 run); off = no protection; nullspace = no regulariser, project the update off the earlier tasks' span (exact retention, free plasticity; cl_c12 showed no beta gives both)")
     run_parser.add_argument("--policy-hnet-beta", type=float, default=None, dest="policy_hnet_beta",
                              help="With --policy-hnet --policy-reg-mode fixed: constant weight on the student's output regulariser (default 0.05). 0.05 learns new tasks but forgets task 0 completely (cl_c11); the saturated share controller sat near 1000 and froze the student instead (cl_c9)")
+    run_parser.add_argument("--policy-emb-init", choices=["copy", "random"], default=None,
+                             dest="policy_emb_init",
+                             help="With --policy-hnet: a new task's embedding starts as a copy of the previous task's (copy, default) or freshly random. nullspace mode forces random, so this is the flag that makes the cl_c13-vs-cl_c12 plasticity comparison controlled")
+    run_parser.add_argument("--policy-ns-orth", type=float, default=None, dest="policy_ns_orth",
+                             help="With --policy-reg-mode nullspace: weight on the penalty keeping the new task's head input out of the protected span (default 0 = cl_c13). cl_c13's free_direction_frac fell 0.99 -> 0.29-0.44 within every task, projecting away most of the head gradient")
     run_parser.add_argument("--policy-hnet-lr", type=float, default=None, dest="policy_hnet_lr",
                              help="With --policy-hnet: Adam lr of the student hypernetwork (default: policy_lr, 1e-4)")
     run_parser.add_argument("--reg-grad-mode", choices=["norm", "project"], default=None, dest="reg_grad_mode",

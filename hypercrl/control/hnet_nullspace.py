@@ -177,3 +177,48 @@ def free_direction_fraction(hnet, bases: List[torch.Tensor], task_id: int) -> fl
     basis = bases[-1].double()
     residual = aug - basis.T @ (basis @ aug)
     return float(residual.norm() / aug.norm())
+
+
+def _head_input(hnet, task_id: int) -> torch.Tensor:
+    """The current task's head activation, **differentiable** in theta and e_t.
+
+    Same trunk walk as :func:`hypernetwork_layer_inputs`, without ``no_grad``
+    and without detaching the embedding, so a penalty built on it can move both.
+    """
+    theta = list(hnet.theta)
+    n_trunk = len(hnet._hidden_dims) // 2
+    h = hnet.get_task_emb(task_id).reshape(1, -1)
+    for p in range(n_trunk):
+        h = F.linear(h, theta[2 * p], theta[2 * p + 1])
+        if hnet._act_fn is not None:
+            h = hnet._act_fn(h)
+    return h.squeeze(0)
+
+
+def protected_alignment_penalty(hnet, bases, task_id: int) -> torch.Tensor:
+    """Squared share of the new task's head input lying *inside* the protected span.
+
+    Equals ``1 - free_direction_fraction**2``, but differentiable, so minimising
+    it rotates the new task's head input out of the protected span.
+
+    Why this exists
+    ---------------
+    cl_c13 showed the capacity cost is **not** the static one the module
+    docstring assumed.  ``free_direction_frac`` started at 0.986-0.994 with a
+    fresh embedding and fell to **0.29-0.44 by the end of every task, in all 3
+    seeds** -- so by then 60-70% of the head gradient was being projected away.
+    The projection holds the *protected* tasks' activations fixed, but nothing
+    stops the *new* task's activations from rotating toward them as its own
+    embedding trains.  That is the leading candidate for cl_c13's weak
+    plasticity (diag t1 4.1 vs beta=0.05's 63.5), with
+    Spearman(free_frac_end, diag reward) = +0.60 over n=6 -- suggestive only.
+
+    Retention is untouched by this term: it only steers where the *new* task
+    sits, and the projection afterwards still removes anything that would move
+    an old task's generated weights.
+    """
+    x = _head_input(hnet, task_id)
+    aug = torch.cat([x, x.new_ones(1)])
+    basis = bases[-1].to(aug.dtype)
+    inside = basis.T @ (basis @ aug)
+    return (inside @ inside) / (aug @ aug).clamp_min(1e-12)

@@ -29,8 +29,12 @@ Regulariser strength is chosen by ``policy_reg_mode``:
     ``--policy-reg-share 0`` selects, whatever the mode.
   * ``"nullspace"`` no regulariser at all: the optimiser update is projected off
     the span the earlier tasks' embeddings feed each hypernet layer, which leaves
-    their generated weights bit-exact while the new task keeps every orthogonal
-    direction at full learning rate.  Ported from HyperCEZ; see
+    their generated weights unchanged to float32 while the new task keeps every
+    orthogonal direction at full learning rate.  Measured in cl_c13 (n=3):
+    filtered ``goal_steps`` drift exactly 0.000 and BWT 0.000, with reward
+    moving <=7.1e-4 relative -- exact on the metric, not bit-identical.
+    ``policy_ns_orth`` > 0 adds the alignment penalty that keeps the new task's
+    head input out of the protected span (cl_c13's capacity collapse).  Ported from HyperCEZ; see
     :mod:`hypercrl.control.hnet_nullspace` for why the beta modes cannot work —
     cl_c12 showed beta is a switch between forgetting and not learning, with a
     dead zone at beta=1 that does neither.
@@ -178,6 +182,14 @@ class _RegularisedStep:
             (beta * reg).backward()
             torch.nn.utils.clip_grad_norm_(t.policy.parameters(), 0.5)
             t._log_reg(reg.item(), beta)
+        if t._orth_lambda and t._bases is not None:
+            # cl_c13: free_direction_frac fell 0.99 -> ~0.35 inside every task, so
+            # most of the head gradient was projected away by the end of it.  Push
+            # the new task's head input back out of the protected span.
+            pen = nsp.protected_alignment_penalty(t.policy.hnet, t._bases, t._task_id)
+            (t._orth_lambda * pen).backward()
+            torch.nn.utils.clip_grad_norm_(t.policy.parameters(), 0.5)
+            t._last_orth_pen = float(pen.detach())
         self.optimizer.step()
         if t._bases is None:
             return
@@ -222,6 +234,10 @@ class HnetPolicyTrainer(PolicyTrainer):
         self._targets = None
         self._bases = None        # null-space mode only; see hnet_nullspace
         self._anchor = None       # theta at the task boundary (null-space mode)
+        # Weight on the alignment penalty that keeps the new task's head input out
+        # of the protected span.  0 reproduces cl_c13 exactly.
+        self._orth_lambda = float(getattr(hparams, "policy_ns_orth", 0.0) or 0.0)
+        self._last_orth_pen = None
         if mode == "nullspace" and self.policy.emb_init != "random":
             # A copied embedding leaves the new task zero free theta capacity.
             logging.getLogger(__name__).warning(
@@ -289,6 +305,9 @@ class HnetPolicyTrainer(PolicyTrainer):
             self._step + 1)
         self._writer.add_scalar("policy_hnet/protected_rank",
                                 float(self._bases[-1].shape[0]), self._step + 1)
+        if self._last_orth_pen is not None:
+            self._writer.add_scalar("policy_hnet/orth_penalty",
+                                    self._last_orth_pen, self._step + 1)
 
     def _log_reg(self, reg: float, beta: float) -> None:
         if self._writer is None or (self._step + 1) % 200:

@@ -737,6 +737,7 @@ def run(hparams):
                 n_tasks=hparams.num_tasks,
                 hnet_arch=tuple(hparams.policy_hnet_arch),
                 te_dim=hparams.policy_hnet_te_dim,
+                emb_init=getattr(hparams, "policy_emb_init", "copy"),
             ).to(hparams.device)
             policy_trainer = HnetPolicyTrainer(policy, hparams)
         policy_trainer._dagger_n_iter = getattr(hparams, "dagger_n_iter", 5)
@@ -1105,7 +1106,7 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
          replay_frac=None, replay_n=None, reg_share=0.8, first_task_mult=1.0,
          policy_hnet=False, policy_reg_share=0.8, reg_grad_mode=None,
          reg_grad_beta=1.0, policy_hnet_lr=None, policy_reg_mode="fixed",
-         policy_hnet_beta=None):
+         policy_hnet_beta=None, policy_emb_init=None, policy_ns_orth=None):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
     hparams.model = "hnet"
@@ -1142,6 +1143,10 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
         hparams.policy_hnet_lr = policy_hnet_lr
     if policy_hnet_beta is not None:
         hparams.policy_hnet_beta = policy_hnet_beta
+    if policy_emb_init is not None:
+        hparams.policy_emb_init = policy_emb_init
+    if policy_ns_orth is not None:
+        hparams.policy_ns_orth = policy_ns_orth
     if no_hnet_reg:
         hparams.beta = 0.0   # same network, continual-learning regulariser off
     if cf_experiment:
@@ -1154,6 +1159,15 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
                                      "share": "_phnet_share",
                                      "off": "_phnet_unprot",
                                      "nullspace": "_phnet_ns"}[hparams.policy_reg_mode]
+            # Separate labels so the analysis cannot pool these with cl_c12/cl_c13.
+            if (getattr(hparams, "policy_emb_init", "copy") == "random"
+                    and hparams.policy_reg_mode != "nullspace"):
+                hparams.cf_condition += "_randemb"   # the plasticity control arm
+            if getattr(hparams, "policy_ns_orth", 0.0):
+                # The value, not just a flag: otherwise a lambda sweep collapses
+                # into one condition and any cf_condition-grouped analysis
+                # (plot_forgetting.py) averages the cells together.
+                hparams.cf_condition += f"_orth{hparams.policy_ns_orth:g}"
         if replay:
             hparams.cf_condition += "_replay"
             if replay_labels == "stored":

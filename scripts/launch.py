@@ -32,6 +32,9 @@ ARMS = {
     "phnet_unprot": ["--policy-hnet", "--policy-reg-share", "0"],  # same, regulariser off
     # No regulariser: project the update off the earlier tasks' span (HyperCEZ).
     "phnet_ns":     ["--policy-hnet", "--policy-reg-mode", "nullspace"],
+    # cl_c14 control: cl_c13's random embedding WITHOUT the projection, so the
+    # plasticity gap can be attributed to one of the two changes, not both.
+    "phnet_rand":   ["--policy-hnet", "--policy-emb-init", "random"],
     "gnorm":        ["--reg-grad-mode", "norm"],     # ||g_reg|| = beta*||g_task||, one run per --grad-betas
     "gproj":        ["--reg-grad-mode", "project"],  # drop g_task's component against g_reg
 }
@@ -64,8 +67,17 @@ ap.add_argument("--phnet-betas", nargs="+", type=float, default=None,
                      "per (lr, beta). 0.05 (the default) learns every task but forgets "
                      "task 0 completely; the old share controller sat near 1000 and froze "
                      "the student. The useful range is in between")
+ap.add_argument("--ns-orths", nargs="+", type=float, default=None,
+                help="phnet_ns arms: weights for the alignment penalty that keeps the "
+                     "new task's head input out of the protected span, one run each. "
+                     "cl_c13 ran at 0 and its free_direction_frac fell from ~0.99 to "
+                     "0.29-0.44 within every task; the penalty is a squared fraction "
+                     "in [0,1], so lambda ~1 makes it comparable to the BC loss")
 ap.add_argument("--first-task-mult", type=float, default=1.0,
                 help="run task 0 this many times longer")
+ap.add_argument("--dry-run", action="store_true",
+                help="print the exact command for every run and exit, without "
+                     "launching anything or creating the output directory")
 ap.add_argument("--wait-for-idle", action="store_true",
                 help="wait until no other training is running before starting")
 args = ap.parse_args()
@@ -81,22 +93,30 @@ if pre.returncode != 0:
              f"{pre.stderr.strip().splitlines()[-1]}\n"
              f"activate the right env first (conda activate safempc)")
 
-os.makedirs(os.path.join(ROOT, args.out), exist_ok=True)
+if not args.dry_run:
+    os.makedirs(os.path.join(ROOT, args.out), exist_ok=True)
 
 # (label, arm, extra args); gnorm expands into one job per beta
 variants = []
 for arm in args.arms:
     if arm == "gnorm":
         variants += [(f"gnorm{b:g}", arm, ["--reg-grad-beta", f"{b:g}"]) for b in args.grad_betas]
-    elif arm.startswith("phnet") and (args.phnet_lrs or args.phnet_betas):
-        # One run per (lr, beta); either axis may be left at its default.
-        for lr, b in itertools.product(args.phnet_lrs or [None],
-                                       args.phnet_betas or [None]):
+    elif arm.startswith("phnet") and (args.phnet_lrs or args.phnet_betas
+                                      or args.ns_orths):
+        # One run per (lr, beta, orth); any axis may be left at its default.
+        # The alignment penalty needs a protected span, so it only applies to
+        # nullspace arms; crossing it into the others would just relabel copies.
+        orths = (args.ns_orths or [None]) if "nullspace" in ARMS[arm] else [None]
+        for lr, b, o in itertools.product(args.phnet_lrs or [None],
+                                          args.phnet_betas or [None],
+                                          orths):
             label, extra = arm, []
             if lr is not None:
                 label += f"_lr{lr:g}"; extra += ["--policy-hnet-lr", f"{lr:g}"]
             if b is not None:
                 label += f"_b{b:g}";   extra += ["--policy-hnet-beta", f"{b:g}"]
+            if o is not None:
+                label += f"_o{o:g}";   extra += ["--policy-ns-orth", f"{o:g}"]
             variants.append((label, arm, extra))
     else:
         variants.append((arm, arm, []))
@@ -106,6 +126,9 @@ devices = itertools.cycle(args.devices)
 print(f"{len(jobs)} run(s), {args.max_parallel} at a time, profile={args.profile}")
 print(f"~{10 if args.profile == 'full' else 4} h per run alone; "
       f"expect longer when several share a GPU\n")
+
+if args.dry_run:
+    args.max_parallel = len(jobs) or 1      # emit every job in one pass
 
 if args.wait_for_idle:
     while subprocess.run(["pgrep", "-f", "main.py run"], capture_output=True).returncode == 0:
@@ -133,6 +156,9 @@ while queue or running:
                 cmd += ["--replay-n", str(args.replay_n)]
         if args.profile == "fast":
             cmd.append("--cl-profile")
+        if args.dry_run:
+            print(f"  {name}\n    {' '.join(cmd)}\n    -> {log}")
+            continue
         fh = open(log, "w")
         p = subprocess.Popen(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT,
                              start_new_session=True)

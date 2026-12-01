@@ -174,6 +174,14 @@ def default_arg_policy(hparams):
     # Adam lr of the student hypernetwork (None = policy_lr).  At 1e-4 it
     # underfits task 0: BC loss 2-5x the plain student's in cl_c7/cl_c8.
     hparams.policy_hnet_lr = None
+    # New task's embedding: "copy" warm-starts it from the previous task's,
+    # "random" keeps the freshly drawn one.  nullspace mode forces "random" (a
+    # copied embedding lies inside the protected span, leaving zero free theta
+    # capacity).  cl_c13 therefore differs from cl_c11/c12 in *two* ways, so the
+    # clean control for the plasticity comparison is fixed beta 0.05 + "random".
+    hparams.policy_emb_init = "copy"
+    # Weight on the null-space alignment penalty (0 = off, i.e. cl_c13).
+    hparams.policy_ns_orth = 0.0
     hparams.policy_replay_n = 512
     # Stored-label replay needs no planner calls, so it can afford every
     # MPC-phase state (None = all).  The expert's per-state labels are mostly
