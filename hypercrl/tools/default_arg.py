@@ -180,6 +180,10 @@ def default_arg_policy(hparams):
     # capacity).  cl_c13 therefore differs from cl_c11/c12 in *two* ways, so the
     # clean control for the plasticity comparison is fixed beta 0.05 + "random".
     hparams.policy_emb_init = "copy"
+    # Overrides policy_emb_init when set: weight on the previous task's embedding,
+    # 1 = copy, 0 = random.  cl_c14 found emb_init is its own stability-plasticity
+    # knob, so this makes it continuous and usable together with nullspace.
+    hparams.policy_emb_mix = None
     # Weight on the null-space alignment penalty (0 = off, i.e. cl_c13).
     hparams.policy_ns_orth = 0.0
     hparams.policy_replay_n = 512

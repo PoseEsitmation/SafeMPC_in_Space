@@ -1,38 +1,36 @@
-import numpy as np
-import random
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import time
-import math
-import torch
-import os
-
-from torch.utils.data import DataLoader
-
-from hypercrl.tools import reset_seed, str_to_act
-from hypercrl.tools import MonitorHnet, HP, Hparams
-from hypercrl.tools.reg_share import RegShareBeta
-from hypercrl.tools import grad_combine
-from hypercrl.control import RandomAgent, MPC, SafeAgent, SafetyFilter
-from hypercrl.control.agent import NNPolicyAgent
-from hypercrl.control.policy_net import PolicyNet, PolicyTrainer
-from hypercrl.control.policy_hnet import HnetPolicy, HnetPolicyTrainer
+from hypercrl.hypercl.utils import optim_step as opstep
+from hypercrl.hypercl.utils import si_regularizer as si
+from hypercrl.hypercl.utils import ewc_regularizer as ewc
+from hypercrl.hypercl.utils import hnet_regularizer as hreg
+from hypercrl.model import reload_model_hnet as reload_model
+from hypercrl.model import build_model_hnet as build_model
+from hypercrl.dataset.datautil import DataCollector
+from hypercrl.envs.cl_env import CLEnvHandler
+from hypercrl.envs.mujoco.half_cheetah_safe import make_cheetah_cbf_fn
+from hypercrl.control.agent import _preprocess_state_torch
 from hypercrl.envs.space_cbf_clf import (make_space_cbf_fn, make_space_clf_fn,
                                          make_space_margin_fn,
                                          make_space_boundary_sampler,
                                          make_space_cbf_feasible_fn)
-from hypercrl.control.agent import _preprocess_state_torch
-from hypercrl.envs.mujoco.half_cheetah_safe import make_cheetah_cbf_fn
-from hypercrl.envs.cl_env import CLEnvHandler
-from hypercrl.dataset.datautil import DataCollector
+from hypercrl.control.policy_hnet import HnetPolicy, HnetPolicyTrainer
+from hypercrl.control.policy_net import PolicyNet, PolicyTrainer
+from hypercrl.control.agent import NNPolicyAgent
+from hypercrl.control import RandomAgent, MPC, SafeAgent, SafetyFilter
+from hypercrl.tools import grad_combine
+from hypercrl.tools.reg_share import RegShareBeta
+from hypercrl.tools import MonitorHnet, HP, Hparams
+from hypercrl.tools import reset_seed, str_to_act
+from torch.utils.data import DataLoader
+import os
+import torch
+import math
+import time
+import matplotlib.pyplot as plt
+import numpy as np
+import random
+import matplotlib
+matplotlib.use('Agg')
 
-from hypercrl.model import build_model_hnet as build_model
-from hypercrl.model import reload_model_hnet as reload_model
-from hypercrl.hypercl.utils import hnet_regularizer as hreg
-from hypercrl.hypercl.utils import ewc_regularizer as ewc
-from hypercrl.hypercl.utils import si_regularizer as si
-from hypercrl.hypercl.utils import optim_step as opstep
 
 class TaskLoss(torch.nn.Module):
     def __init__(self, hparams, mnet):
@@ -82,7 +80,7 @@ class TaskLoss(torch.nn.Module):
             inv_var = torch.exp(-logvar)
             loss = ((mu - gt) ** 2) * inv_var + logvar
             loss = loss.sum() / self.y_dim
-           
+
             if add_reg_logvar:
                 loss += self.reg_logvar(weights)
 
@@ -94,6 +92,7 @@ class TaskLoss(torch.nn.Module):
 
         return loss
 
+
 class TaskLossMT(TaskLoss):
     def __init__(self, hparams, mnet, hnet, collector, task_id):
         super().__init__(hparams, mnet)
@@ -101,7 +100,7 @@ class TaskLossMT(TaskLoss):
         self.task_id = task_id
         self.hparams = hparams
         self.device = hparams.device
-    
+
         self.add_trainset(collector, task_id, hparams)
 
     def add_trainset(self, collector, task_id, hparams):
@@ -110,7 +109,7 @@ class TaskLossMT(TaskLoss):
             train_set, _ = collector.get_dataset(tid)
 
             train_loader = torch.utils.data.DataLoader(train_set, batch_size=hparams.bs,
-                shuffle=True, drop_last=True)
+                                                       shuffle=True, drop_last=True)
             old_data.append(train_loader)
             old_data_iter.append(iter(train_loader))
 
@@ -128,13 +127,14 @@ class TaskLossMT(TaskLoss):
             data = next(loader_it)
 
         x_t, a_t, x_tt = data
-        x_t, a_t, x_tt = x_t.to(self.device), a_t.to(self.device), x_tt.to(self.device)
+        x_t, a_t, x_tt = x_t.to(self.device), a_t.to(
+            self.device), x_tt.to(self.device)
 
         # Forward Pass
         X = torch.cat((x_t, a_t), dim=-1)
         weights = self.hnet.forward(tid)
         Y = self.mnet.forward(X, weights)
-        
+
         # Task-specific loss.
         loss_task = super().forward(Y, x_tt, weights, add_reg_logvar=False)
         return loss_task
@@ -145,10 +145,11 @@ class TaskLossMT(TaskLoss):
             loss += self.replay(tid)
         return loss
 
+
 class TaskLossReplay(TaskLossMT):
     def __init__(self, hparams, mnet, hnet, collector, task_id):
         super().__init__(hparams, mnet, hnet, collector, task_id)
-    
+
     def add_trainset(self, collector, task_id, hparams):
         old_data, old_data_iter = [], []
         M = hparams.bs // task_id if task_id > 0 else 0
@@ -156,13 +157,13 @@ class TaskLossReplay(TaskLossMT):
             train_set, _ = collector.get_dataset(tid)
 
             train_loader = torch.utils.data.DataLoader(train_set, batch_size=M,
-                shuffle=True, drop_last=True)
+                                                       shuffle=True, drop_last=True)
             old_data.append(train_loader)
             old_data_iter.append(iter(train_loader))
 
         self.old_data = old_data
         self.old_data_iter = old_data_iter
-    
+
 
 def augment_model(task_id, mnet, hnet, collector, hparams):
 
@@ -186,7 +187,7 @@ def augment_model(task_id, mnet, hnet, collector, hparams):
     hnet.to(device)
 
     # Optimize over the GP model params and likelihood param
-    
+
     mnet.train()
     hnet.train()
 
@@ -211,50 +212,52 @@ def augment_model(task_id, mnet, hnet, collector, hparams):
 
     regularized_params = list(hnet.theta)
     if task_id > 0 and hparams.plastic_prev_tembs:
-        for i in range(task_id): # for all previous task embeddings
+        for i in range(task_id):  # for all previous task embeddings
             regularized_params.append(hnet.get_task_emb(i))
     theta_optimizer = torch.optim.Adam(regularized_params, lr=hparams.lr_hyper)
     # We only optimize the task embedding corresponding to the current task,
     # the remaining ones stay constant.
     emb_optimizer = torch.optim.Adam([hnet.get_task_emb(task_id)],
-                               lr=hparams.lr_hyper)
+                                     lr=hparams.lr_hyper)
 
-    trainer_misc = (targets, mll, theta_optimizer, emb_optimizer,regularized_params,
-        fisher_ests, si_omega)
+    trainer_misc = (targets, mll, theta_optimizer, emb_optimizer, regularized_params,
+                    fisher_ests, si_omega)
 
     return trainer_misc
+
 
 def augment_model_after(task_id, mnet, hnet, hparams, collector):
     if hparams.model == "hnet_si":
         si.update_omega(mnet, hnet, hparams.si_eps, task_id)
 
     if hparams.ewc_weight_importance:
-        ## Estimate Fisher for outputs of the hypernetwork.
+        # Estimate Fisher for outputs of the hypernetwork.
         weights = hnet.forward(task_id)
 
         # Note, there are actually no parameters in the main network.
         fake_main_params = torch.nn.ParameterList()
         for i, W in enumerate(weights):
             fake_main_params.append(torch.nn.Parameter(torch.Tensor(*W.shape),
-                                                 requires_grad=True))
+                                                       requires_grad=True))
             fake_main_params[i].data = weights[i].detach().to(hparams.device)
 
         ewc.compute_fisher(task_id, collector, fake_main_params, hparams.device, mnet,
-            empirical_fisher=True, online=False, n_max=hparams.n_fisher,
-            regression=True, allowed_outputs=None, out_var=hparams.out_var)
+                           empirical_fisher=True, online=False, n_max=hparams.n_fisher,
+                           regression=True, allowed_outputs=None, out_var=hparams.out_var)
+
 
 def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
 
     # Data Loader
     train_loader = torch.utils.data.DataLoader(train_set, batch_size=hparams.bs, shuffle=True,
-            drop_last=True, num_workers=hparams.num_ds_worker)
+                                               drop_last=True, num_workers=hparams.num_ds_worker)
 
     # DEVICE
     device = hparams.device
 
     regged_outputs = None
 
-    targets, mll, theta_optimizer, emb_optimizer,regularized_params, \
+    targets, mll, theta_optimizer, emb_optimizer, regularized_params, \
         fisher_ests, si_omega = trainer_misc
 
     # Whether the regularizer will be computed during training?
@@ -281,13 +284,14 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
         for i, data in enumerate(train_loader):
             if len(data) == 3:
                 x_t, a_t, x_tt = data
-                x_t, a_t, x_tt = x_t.to(device), a_t.to(device), x_tt.to(device)
+                x_t, a_t, x_tt = x_t.to(device), a_t.to(
+                    device), x_tt.to(device)
                 X = torch.cat((x_t, a_t), dim=-1)
             else:
                 X, x_tt = data
                 X, x_tt = X.to(device), x_tt.to(device)
 
-            ### Train theta and task embedding.
+            # Train theta and task embedding.
             theta_optimizer.zero_grad()
             emb_optimizer.zero_grad()
 
@@ -295,7 +299,7 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
             if hparams.model == "hnet_si":
                 si.si_update_optim_step(mnet, weights, task_id)
                 for weight in weights:
-                    weight.retain_grad() # save grad for calculate si path integral
+                    weight.retain_grad()  # save grad for calculate si path integral
 
             Y = mnet.forward(X, weights)
             # Task-specific loss.
@@ -303,8 +307,9 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
             # We already compute the gradients, to then be able to compute delta
             # theta.
             loss_task.backward(retain_graph=calc_reg,
-                            create_graph=hparams.backprop_dt and calc_reg)
-            torch.nn.utils.clip_grad_norm_(hnet.get_task_emb(task_id), hparams.grad_max_norm)
+                               create_graph=hparams.backprop_dt and calc_reg)
+            torch.nn.utils.clip_grad_norm_(
+                hnet.get_task_emb(task_id), hparams.grad_max_norm)
 
             # The task embedding is only trained on the task-specific loss.
             # Note, the gradients accumulated so far are from "loss_task".
@@ -328,8 +333,8 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
                     dTheta = None
                 else:
                     dTheta = opstep.calc_delta_theta(theta_optimizer,
-                        hparams.use_sgd_change, lr=hparams.lr_hyper,
-                        detach_dt=not hparams.backprop_dt)
+                                                     hparams.use_sgd_change, lr=hparams.lr_hyper,
+                                                     detach_dt=not hparams.backprop_dt)
 
                 if hparams.plastic_prev_tembs:
                     dTembs = dTheta[-task_id:]
@@ -338,15 +343,16 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
                     dTembs = None
 
                 loss_reg = hreg.calc_fix_target_reg(hnet, task_id,
-                    targets=targets, dTheta=dTheta, dTembs=dTembs, mnet=mnet,
-                    inds_of_out_heads=regged_outputs,
-                    fisher_estimates=fisher_ests,
-                    si_omega=si_omega)
-                
+                                                    targets=targets, dTheta=dTheta, dTembs=dTembs, mnet=mnet,
+                                                    inds_of_out_heads=regged_outputs,
+                                                    fisher_estimates=fisher_ests,
+                                                    si_omega=si_omega)
+
                 loss_reg = loss_reg * Y.size(0)
                 beta = hparams.beta
                 if reg_ctrl is not None:
-                    beta = reg_ctrl.update(task_id, loss_task.item(), loss_reg.item())
+                    beta = reg_ctrl.update(
+                        task_id, loss_task.item(), loss_reg.item())
 
                 if grad_mode is None:
                     loss_reg = loss_reg * beta
@@ -368,27 +374,30 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
                         beta = scale   # effective weight, for the logs
                         loss_reg = loss_reg.detach() * scale
 
-                if grad_tloss is not None: # Debug
-                    grad_full = torch.cat([d.grad.view(-1) for d in hnet.theta])
+                if grad_tloss is not None:  # Debug
+                    grad_full = torch.cat([d.grad.view(-1)
+                                          for d in hnet.theta])
                     # Grad of regularizer.
                     grad_diff = grad_full - grad_tloss
                     grad_diff_norm = torch.norm(grad_diff, 2)
-                    
+
                     # Cosine between regularizer gradient and task-specific
                     # gradient.
                     if dTheta is None:
                         dTheta = opstep.calc_delta_theta(theta_optimizer,
-                            hparams.use_sgd_change, lr=hparams.lr_hyper,
-                            detach_dt=not hparams.backprop_dt)
+                                                         hparams.use_sgd_change, lr=hparams.lr_hyper,
+                                                         detach_dt=not hparams.backprop_dt)
                     dT_vec = torch.cat([d.view(-1).clone() for d in dTheta])
                     # Not grad_cos: that name holds cos(g_task, g_reg) for the
                     # reg_grad_mode logs and would be overwritten here.
-                    dtheta_cos = torch.nn.functional.cosine_similarity(grad_diff.view(1,-1),
-                                                dT_vec.view(1,-1))
+                    dtheta_cos = torch.nn.functional.cosine_similarity(grad_diff.view(1, -1),
+                                                                       dT_vec.view(1, -1))
 
-                    grad_tloss = (grad_tloss, grad_full, grad_diff_norm, dtheta_cos)
+                    grad_tloss = (grad_tloss, grad_full,
+                                  grad_diff_norm, dtheta_cos)
 
-            torch.nn.utils.clip_grad_norm_(regularized_params, hparams.grad_max_norm)
+            torch.nn.utils.clip_grad_norm_(
+                regularized_params, hparams.grad_max_norm)
             theta_optimizer.step()
 
             logger.train_step(loss_task, loss_reg, dTheta, grad_tloss, weights,
@@ -400,6 +409,7 @@ def train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams):
             if it >= hparams.train_dynamic_iters:
                 break
 
+
 def plot_embs(hparams, embs):
     fig = plt.figure()
     ax = fig.add_subplot(1, 1, 1)
@@ -409,6 +419,7 @@ def plot_embs(hparams, embs):
         ax.plot(emb[0], emb[1], 'kx')
     fig.savefig(f'{hparams.save_folder}/embedding_{hparams.seed}.png')
 
+
 def play_model(hparams):
     _, hnet, agent, checkpoint, _ = reload_model(hparams, need_data=False)
 
@@ -417,7 +428,7 @@ def play_model(hparams):
 
     # Task Embedding
     embs = hnet.get_task_embs()
-    #plot_embs(hparams, embs)
+    # plot_embs(hparams, embs)
 
     num_tasks = checkpoint['num_tasks_seen']
     if num_tasks == 0:
@@ -439,15 +450,18 @@ def play_model(hparams):
             while (not done):
                 env.render()
                 u_t = agent.act(x_t, task_id=task_id).cpu().numpy()
-                x_tt, reward, done, _ = env.step(u_t.reshape(env.action_space.shape))
+                x_tt, reward, done, _ = env.step(
+                    u_t.reshape(env.action_space.shape))
                 x_t = x_tt
                 rewards.append(reward)
             eprew = np.sum(rewards)
             avg_rewards.append(eprew)
-            print(f"Task {task_id + 1}, episode reward {eprew}, ep length {len(rewards)}")
+            print(
+                f"Task {task_id + 1}, episode reward {eprew}, ep length {len(rewards)}")
 
         avg_reward = np.mean(avg_rewards)
         print(f"Average reward for task {task_id + 1} is {avg_reward}")
+
 
 def _eval_nn_policy(
     nn_agent, env, task_id: int, writer, global_step: int,
@@ -478,16 +492,16 @@ def _eval_nn_policy(
         the *learned policy itself* is safe, independent of the QP filter.
         The filter is restored afterwards regardless of outcome.
     """
-    all_rewards       = []
-    all_koz           = []
-    all_filter_frac   = []
+    all_rewards = []
+    all_koz = []
+    all_filter_frac = []
     all_fallback_frac = []
-    all_du_mean       = []
-    all_du_max        = []
-    all_min_margin    = []
-    all_att_err       = []
-    all_goal_steps    = []
-    all_att_err_mean  = []
+    all_du_mean = []
+    all_du_max = []
+    all_min_margin = []
+    all_att_err = []
+    all_goal_steps = []
+    all_att_err_mean = []
 
     saved_filter = getattr(nn_agent, "safety_filter", None)
     if disable_filter:
@@ -498,25 +512,25 @@ def _eval_nn_policy(
         for _ in range(n_episodes):
             x_t, _ = env.reset()
             nn_agent.reset()
-            done         = False
-            ep_reward    = 0.0
-            koz_hits     = 0
-            n_steps      = 0
-            n_filter     = 0
-            n_fallback   = 0
-            du_norms     = []
-            min_margin   = float("inf")
+            done = False
+            ep_reward = 0.0
+            koz_hits = 0
+            n_steps = 0
+            n_filter = 0
+            n_fallback = 0
+            du_norms = []
+            min_margin = float("inf")
             att_err_final = float("nan")
-            goal_steps   = 0
-            att_err_sum  = 0.0
+            goal_steps = 0
+            att_err_sum = 0.0
 
             while not done:
                 u = nn_agent.act(x_t, task_id=task_id).detach().cpu().numpy()
                 x_tt, reward, terminated, truncated, info = env.step(
                     u.reshape(env.action_space.shape))
-                done       = terminated or truncated
+                done = terminated or truncated
                 ep_reward += reward
-                n_steps   += 1
+                n_steps += 1
                 if info.get("keep_out_violation"):
                     koz_hits += 1
                 if sf is not None:
@@ -533,7 +547,7 @@ def _eval_nn_policy(
                 min_margin = min(min_margin, float(theta_margin_deg))
                 att_err_final = 2 * np.degrees(
                     np.arccos(np.clip(np.abs(x_tt[0]), 0.0, 1.0)))
-                goal_steps  += att_err_final <= 0.25   # where the +9/step bonus pays
+                goal_steps += att_err_final <= 0.25   # where the +9/step bonus pays
                 att_err_sum += att_err_final
                 x_t = x_tt
 
@@ -552,29 +566,39 @@ def _eval_nn_policy(
         if disable_filter:
             nn_agent.set_safety_filter(saved_filter)
 
-    avg_reward     = float(np.mean(all_rewards))
-    avg_koz        = float(np.mean(all_koz))
-    avg_filt_frac  = float(np.mean(all_filter_frac))
-    avg_fb_frac    = float(np.mean(all_fallback_frac))
-    avg_du_mean    = float(np.mean(all_du_mean)) if all_du_mean else 0.0
-    avg_du_max     = float(np.max(all_du_max))   if all_du_max  else 0.0
+    avg_reward = float(np.mean(all_rewards))
+    avg_koz = float(np.mean(all_koz))
+    avg_filt_frac = float(np.mean(all_filter_frac))
+    avg_fb_frac = float(np.mean(all_fallback_frac))
+    avg_du_mean = float(np.mean(all_du_mean)) if all_du_mean else 0.0
+    avg_du_max = float(np.max(all_du_max)) if all_du_max else 0.0
     avg_min_margin = float(np.mean(all_min_margin))
-    avg_att_err    = float(np.nanmean(all_att_err))
+    avg_att_err = float(np.nanmean(all_att_err))
     # Worst case across episodes — with many validation episodes the means
     # above hide the tail, and the tail is what safety is about.
     worst_min_margin = float(np.min(all_min_margin))
-    max_koz          = float(np.max(all_koz))
+    max_koz = float(np.max(all_koz))
 
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/reward",               avg_reward,     global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/koz_violations",       avg_koz,        global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/filter_fraction",      avg_filt_frac,  global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/filter_fallback_frac", avg_fb_frac,    global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/filter_du_mean",       avg_du_mean,    global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/filter_du_max",        avg_du_max,     global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/min_theta_margin_deg", avg_min_margin, global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/att_err_final_deg",    avg_att_err,    global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/min_theta_margin_worst", worst_min_margin, global_step)
-    writer.add_scalar(f"{tag_prefix}/task_{task_id}/koz_violations_max",     max_koz,          global_step)
+    writer.add_scalar(f"{tag_prefix}/task_{task_id}/reward",
+                      avg_reward,     global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/koz_violations",       avg_koz,        global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/filter_fraction",      avg_filt_frac,  global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/filter_fallback_frac", avg_fb_frac,    global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/filter_du_mean",       avg_du_mean,    global_step)
+    writer.add_scalar(f"{tag_prefix}/task_{task_id}/filter_du_max",
+                      avg_du_max,     global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/min_theta_margin_deg", avg_min_margin, global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/att_err_final_deg",    avg_att_err,    global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/min_theta_margin_worst", worst_min_margin, global_step)
+    writer.add_scalar(
+        f"{tag_prefix}/task_{task_id}/koz_violations_max",     max_koz,          global_step)
     print(
         f"  [{tag_prefix}] task {task_id}  n_eps={n_episodes}  reward={avg_reward:.2f}"
         f"  koz={avg_koz:.1f} (max {max_koz:.0f})"
@@ -611,8 +635,10 @@ def _log_filter_success(writer, task_id: int, step: int, res_f: dict, res_u: dic
         rate = min(max(1.0 - res_f["koz"] / res_u["koz"], 0.0), 1.0)
     else:
         rate = 1.0
-    writer.add_scalar(f"dagger_eval/task_{task_id}/filter_saves_per_ep",  saves, step)
-    writer.add_scalar(f"dagger_eval/task_{task_id}/filter_success_rate", rate,  step)
+    writer.add_scalar(
+        f"dagger_eval/task_{task_id}/filter_saves_per_ep",  saves, step)
+    writer.add_scalar(
+        f"dagger_eval/task_{task_id}/filter_success_rate", rate,  step)
     print(f"  [filter] prevented {saves:.1f} violation-steps/ep  "
           f"success_rate={rate:.0%}")
 
@@ -712,8 +738,10 @@ def run(hparams):
                     f"--norms-path: no normalisation stats at '{norms_path}' "
                     f"(pass --norms-path none to estimate them from this run)")
             payload = torch.load(norms_path, weights_only=True)
-            collector.load_frozen_norms(payload["norms"], payload.get("diff_norms"))
-            print(f"[norms] loaded frozen normalisation stats from {norms_path}")
+            collector.load_frozen_norms(
+                payload["norms"], payload.get("diff_norms"))
+            print(
+                f"[norms] loaded frozen normalisation stats from {norms_path}")
 
         # Build model
         mnet, hnet = build_model(hparams)
@@ -725,7 +753,8 @@ def run(hparams):
         policy = PolicyNet(
             state_dim=hparams.state_dim,
             action_dim=hparams.control_dim,
-            n_tasks=hparams.num_tasks if getattr(hparams, "policy_replay", False) else 0,
+            n_tasks=hparams.num_tasks if getattr(
+                hparams, "policy_replay", False) else 0,
         ).to(hparams.device)
         policy_trainer = PolicyTrainer(policy, hparams)
         if getattr(hparams, "policy_hnet", False):
@@ -738,6 +767,7 @@ def run(hparams):
                 hnet_arch=tuple(hparams.policy_hnet_arch),
                 te_dim=hparams.policy_hnet_te_dim,
                 emb_init=getattr(hparams, "policy_emb_init", "copy"),
+                emb_mix=getattr(hparams, "policy_emb_mix", None),
             ).to(hparams.device)
             policy_trainer = HnetPolicyTrainer(policy, hparams)
         policy_trainer._dagger_n_iter = getattr(hparams, "dagger_n_iter", 5)
@@ -791,7 +821,8 @@ def run(hparams):
         task_steps = hparams.max_iteration
         n_dagger = getattr(hparams, "dagger_n_iter", 5)
         if task_id == 0 and getattr(hparams, "first_task_mult", 1.0) != 1.0:
-            task_steps = int(round(hparams.max_iteration * hparams.first_task_mult))
+            task_steps = int(
+                round(hparams.max_iteration * hparams.first_task_mult))
             start = getattr(hparams, "policy_train_start", 0)
             n_dagger = int(round(n_dagger * (task_steps - start)
                                  / max(1, hparams.max_iteration - start)))
@@ -811,7 +842,8 @@ def run(hparams):
             u = np.clip(rand_pi.act(x_t),
                         env.action_space.low.reshape(-1, 1),
                         env.action_space.high.reshape(-1, 1))
-            x_tt, _, terminated, truncated, info = env.step(u.reshape(env.action_space.shape))
+            x_tt, _, terminated, truncated, info = env.step(
+                u.reshape(env.action_space.shape))
             done = terminated or truncated
             if info.get("keep_out_violation"):
                 rand_koz_hits += 1
@@ -821,9 +853,11 @@ def run(hparams):
             logger._log_safety(info, task_id, global_step=it)
             if done:
                 x_t, _ = env.reset()
-        print(f"  [random phase] task {task_id} koz_violations={rand_koz_hits}/{hparams.init_rand_steps}")
+        print(
+            f"  [random phase] task {task_id} koz_violations={rand_koz_hits}/{hparams.init_rand_steps}")
         if logger.writer is not None:
-            logger.writer.add_scalar(f"random_phase/task_{task_id}/koz_violations", rand_koz_hits, task_id)
+            logger.writer.add_scalar(
+                f"random_phase/task_{task_id}/koz_violations", rand_koz_hits, task_id)
 
         # Freeze the normalisation statistics on the first task's random data
         # (actions get the identity transform — the box is already [-1,1]³).
@@ -859,26 +893,29 @@ def run(hparams):
                 # Train Dynamics Model
                 ts = time.time()
                 train_set, _ = collector.get_dataset(task_id)
-                train(task_id, mnet, hnet, trainer_misc, logger, train_set, hparams)
+                train(task_id, mnet, hnet, trainer_misc,
+                      logger, train_set, hparams)
                 print("Training time", time.time() - ts)
 
                 # Rebuild CBF/CLF fns now that per-task norms are finalised.
                 if getattr(hparams, "policy_use_safety_loss", False):
                     if hparams.env == "half_cheetah_safe":
                         x_mu, x_std, a_mu, a_std = collector.norm(task_id)
-                        unwrapped = env.unwrapped if hasattr(env, "unwrapped") else env
+                        unwrapped = env.unwr``apped if hasattr(env, "unwrapped") else env
                         policy_trainer.cbf_fn = make_cheetah_cbf_fn(
                             unwrapped.keep_out_zones, x_mu, x_std, a_mu, a_std)
                     elif hparams.env.startswith("spaceEnv"):
                         x_mu, x_std, a_mu, a_std = collector.norm(task_id)
-                        _raw_env = env.unwrapped if hasattr(env, 'unwrapped') else env
+                        _raw_env = env.unwrapped if hasattr(
+                            env, 'unwrapped') else env
                         policy_trainer.cbf_fn = make_space_cbf_fn(
                             x_mu, x_std, a_mu, a_std, _raw_env.inertia,
                             B=_raw_env.B, u_max_torque=_raw_env.u_max_torque)
                         policy_trainer.clf_fn = make_space_clf_fn(
                             x_mu, x_std, a_mu, a_std, _raw_env.inertia, B=_raw_env.B)
                         # θ-margin extractor for safety-prioritised sampling
-                        policy_trainer.margin_fn = make_space_margin_fn(x_mu, x_std)
+                        policy_trainer.margin_fn = make_space_margin_fn(
+                            x_mu, x_std)
                         # Synthetic KOZ-corridor states for the CBF penalty —
                         # the training data is all-safe, so without these the
                         # CBF loss never fires (baseline_33: loss_cbf == 0).
@@ -906,19 +943,23 @@ def run(hparams):
                         bl_env = logger.eval_envs.get_env(task_id)
                         nn_agent.cache_state_norm(task_id)
                         if hasattr(bl_env, 'get_safety_filter'):
-                            nn_agent.set_safety_filter(bl_env.get_safety_filter())
-                        print(f"  [baseline eval] task {task_id} — untrained policy (round 0)")
+                            nn_agent.set_safety_filter(
+                                bl_env.get_safety_filter())
+                        print(
+                            f"  [baseline eval] task {task_id} — untrained policy (round 0)")
                         _bl_f = _eval_nn_policy(
                             nn_agent, bl_env, task_id, logger.writer,
                             policy_trainer._step,
-                            n_episodes=getattr(hparams, "dagger_val_eps_filtered", 10),
+                            n_episodes=getattr(
+                                hparams, "dagger_val_eps_filtered", 10),
                             tag_prefix="dagger_eval_filtered",
                             disable_filter=False,
                         )
                         _bl_u = _eval_nn_policy(
                             nn_agent, bl_env, task_id, logger.writer,
                             policy_trainer._step,
-                            n_episodes=getattr(hparams, "dagger_val_eps_unfiltered", 40),
+                            n_episodes=getattr(
+                                hparams, "dagger_val_eps_unfiltered", 40),
                             tag_prefix="dagger_eval_unfiltered",
                             disable_filter=True,
                         )
@@ -956,25 +997,28 @@ def run(hparams):
                     if logger.writer is not None:
                         n_dyn = bc_base.tensors[0].shape[0]
                         n_dag = len(policy_trainer._dag_states)
-                        logger.writer.add_scalar("policy/train_set_n_dyn", n_dyn, logger.env_iter)
-                        logger.writer.add_scalar("policy/train_set_n_dag", n_dag, logger.env_iter)
+                        logger.writer.add_scalar(
+                            "policy/train_set_n_dyn", n_dyn, logger.env_iter)
+                        logger.writer.add_scalar(
+                            "policy/train_set_n_dag", n_dag, logger.env_iter)
             if getattr(hparams, 'render', False):
                 env.render()
             # Cache the mainnet weight
             agent.cache_hnet(task_id)
             # Run MPC
             u_t = agent.act(x_t, task_id=task_id).detach().cpu().numpy()
-            x_tt, reward, terminated, truncated, info = env.step(u_t.reshape(env.action_space.shape))
+            x_tt, reward, terminated, truncated, info = env.step(
+                u_t.reshape(env.action_space.shape))
             done = terminated or truncated
-                
-            # Update the dataset of the env in which we're training 
+
+            # Update the dataset of the env in which we're training
             collector.add(x_t, u_t, x_tt, task_id)
             x_t = x_tt
 
             if done:
                 x_t, _ = env.reset()
                 agent.reset()
-  
+
             logger.env_step(x_tt, reward, done, info, task_id)
 
             # Periodically run one eval episode with the NN policy and log reward.
@@ -1001,10 +1045,11 @@ def run(hparams):
                 nn_agent.cache_state_norm(task_id)
 
                 # Capture norms for the closure — populated by cache_state_norm above.
-                _x_mu  = nn_agent.x_mu   # (1, proc_dim) on device, or None
+                _x_mu = nn_agent.x_mu   # (1, proc_dim) on device, or None
                 _x_std = nn_agent.x_std
-                _a_mu  = nn_agent.a_mu.cpu().numpy().flatten() if nn_agent.a_mu is not None else None
-                _a_std = nn_agent.a_std.cpu().numpy().flatten() if nn_agent.a_std is not None else None
+                _a_mu = nn_agent.a_mu.cpu().numpy().flatten() if nn_agent.a_mu is not None else None
+                _a_std = nn_agent.a_std.cpu().numpy().flatten(
+                ) if nn_agent.a_std is not None else None
 
                 def _preprocess_for_dagger(raw_obs):
                     import torch as _torch
@@ -1028,7 +1073,8 @@ def run(hparams):
                     writer=logger.writer,
                     a_mu=_a_mu,
                     a_std=_a_std,
-                    filter_rollouts=getattr(hparams, "dagger_filter_rollouts", False),
+                    filter_rollouts=getattr(
+                        hparams, "dagger_filter_rollouts", False),
                     bc_skip_first_n=hparams.init_rand_steps,
                     student_frac=getattr(hparams, "dagger_student_frac", 0.0),
                 )
@@ -1055,7 +1101,8 @@ def run(hparams):
                 )
                 _dv_u = _eval_nn_policy(
                     nn_agent, val_env, task_id, logger.writer, policy_trainer._step,
-                    n_episodes=getattr(hparams, "dagger_val_eps_unfiltered", 20),
+                    n_episodes=getattr(
+                        hparams, "dagger_val_eps_unfiltered", 20),
                     tag_prefix="dagger_eval_unfiltered",
                     disable_filter=True,
                 )
@@ -1085,6 +1132,7 @@ def run(hparams):
     envs.close()
     logger.writer.close()
 
+
 def chunked_hnet(env, seed=None, savepath=None, play=False, render=False, run_name=None):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
@@ -1106,7 +1154,8 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
          replay_frac=None, replay_n=None, reg_share=0.8, first_task_mult=1.0,
          policy_hnet=False, policy_reg_share=0.8, reg_grad_mode=None,
          reg_grad_beta=1.0, policy_hnet_lr=None, policy_reg_mode="fixed",
-         policy_hnet_beta=None, policy_emb_init=None, policy_ns_orth=None):
+         policy_hnet_beta=None, policy_emb_init=None, policy_ns_orth=None,
+         policy_emb_mix=None):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
     hparams.model = "hnet"
@@ -1145,6 +1194,8 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
         hparams.policy_hnet_beta = policy_hnet_beta
     if policy_emb_init is not None:
         hparams.policy_emb_init = policy_emb_init
+    if policy_emb_mix is not None:
+        hparams.policy_emb_mix = policy_emb_mix
     if policy_ns_orth is not None:
         hparams.policy_ns_orth = policy_ns_orth
     if no_hnet_reg:
@@ -1163,6 +1214,8 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
             if (getattr(hparams, "policy_emb_init", "copy") == "random"
                     and hparams.policy_reg_mode != "nullspace"):
                 hparams.cf_condition += "_randemb"   # the plasticity control arm
+            if getattr(hparams, "policy_emb_mix", None) is not None:
+                hparams.cf_condition += f"_mix{hparams.policy_emb_mix:g}"
             if getattr(hparams, "policy_ns_orth", 0.0):
                 # The value, not just a flag: otherwise a lambda sweep collapses
                 # into one condition and any cf_condition-grouped analysis
@@ -1190,11 +1243,12 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
         # Rounds span the whole trainable stretch (policy_train_start → end):
         hparams.dagger_n_iter = (hparams.max_iteration
                                  - hparams.policy_train_start) // hparams.dagger_every
-        hparams.dagger_n_rollout = 3          # 3 rollouts/iter (0.4 → 1-2 student)
+        # 3 rollouts/iter (0.4 → 1-2 student)
+        hparams.dagger_n_rollout = 3
         hparams.dagger_val_eps_filtered = 10  # filter_fraction is the headline
-                                              # decline metric — 5 eps was too
-                                              # noisy for a rare-event rate
-                                              # (unfiltered stays cheap at 40)
+        # decline metric — 5 eps was too
+        # noisy for a rare-event rate
+        # (unfiltered stays cheap at 40)
 
     hparams = Hparams.add_hnet_hparams(hparams)
     if no_hnet_reg:
@@ -1211,6 +1265,7 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
     else:
         run(hparams)
 
+
 def hnet_si(env, seed=None, savepath=None, play=False, run_name=None):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
@@ -1224,6 +1279,7 @@ def hnet_si(env, seed=None, savepath=None, play=False, run_name=None):
         play_model(hparams)
     else:
         run(hparams)
+
 
 def hnet_ewc(env, seed=None, savepath=None, play=False, run_name=None):
     # Hyperparameters
@@ -1240,6 +1296,7 @@ def hnet_ewc(env, seed=None, savepath=None, play=False, run_name=None):
     else:
         run(hparams)
 
+
 def hnet_mt(env, seed=None, savepath=None, play=False, render=False, run_name=None):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
@@ -1255,6 +1312,7 @@ def hnet_mt(env, seed=None, savepath=None, play=False, render=False, run_name=No
     else:
         run(hparams)
 
+
 def hnet_replay(env, seed=None, savepath=None, play=False, render=False, run_name=None):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
@@ -1266,11 +1324,11 @@ def hnet_replay(env, seed=None, savepath=None, play=False, render=False, run_nam
     hparams.grad_max_norm = 5
     hparams.plastic_prev_tembs = True
 
-
     if play:
         play_model(hparams)
     else:
         run(hparams)
+
 
 if __name__ == "__main__":
     import fire

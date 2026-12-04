@@ -70,6 +70,7 @@ def run_hnet(args):
         policy_hnet_lr=getattr(args, 'policy_hnet_lr', None),
         policy_hnet_beta=getattr(args, 'policy_hnet_beta', None),
         policy_emb_init=getattr(args, 'policy_emb_init', None),
+        policy_emb_mix=getattr(args, 'policy_emb_mix', None),
         policy_ns_orth=getattr(args, 'policy_ns_orth', None),
         reg_grad_mode=getattr(args, 'reg_grad_mode', None),
         reg_grad_beta=getattr(args, 'reg_grad_beta', 1.0),
@@ -267,6 +268,8 @@ def main():
     run_parser.add_argument("--policy-emb-init", choices=["copy", "random"], default=None,
                              dest="policy_emb_init",
                              help="With --policy-hnet: a new task's embedding starts as a copy of the previous task's (copy, default) or freshly random. nullspace mode forces random, so this is the flag that makes the cl_c13-vs-cl_c12 plasticity comparison controlled")
+    run_parser.add_argument("--policy-emb-mix", type=float, default=None, dest="policy_emb_mix",
+                             help="With --policy-hnet: new task's embedding = alpha*previous + (1-alpha)*random, renormalised; overrides --policy-emb-init (1 = copy, 0 = random). cl_c14 showed copy gives plasticity and random gives retention, so this is the dial between them, usable with nullspace for exact retention plus a warm start")
     run_parser.add_argument("--policy-ns-orth", type=float, default=None, dest="policy_ns_orth",
                              help="With --policy-reg-mode nullspace: weight on the penalty keeping the new task's head input out of the protected span (default 0 = cl_c13). cl_c13's free_direction_frac fell 0.99 -> 0.29-0.44 within every task, projecting away most of the head gradient")
     run_parser.add_argument("--policy-hnet-lr", type=float, default=None, dest="policy_hnet_lr",

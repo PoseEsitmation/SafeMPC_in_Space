@@ -66,7 +66,8 @@ class HnetPolicy(nn.Module):
     def __init__(self, state_dim: int, action_dim: int, n_tasks: int,
                  hidden_dims: tuple = (256, 256, 256, 256),
                  hnet_arch: tuple = (128, 128), te_dim: int = 10,
-                 temb_std: float = 1.0, emb_init: str = "copy") -> None:
+                 temb_std: float = 1.0, emb_init: str = "copy",
+                 emb_mix: float = None) -> None:
         super().__init__()
         self.n_tasks = n_tasks
         self.action_dim = action_dim
@@ -74,6 +75,11 @@ class HnetPolicy(nn.Module):
         if emb_init not in ("copy", "random"):
             raise ValueError(f"emb_init must be copy/random, got {emb_init!r}")
         self.emb_init = emb_init
+        if emb_mix is not None and not 0.0 <= float(emb_mix) <= 1.0:
+            raise ValueError(f"emb_mix must be in [0, 1], got {emb_mix!r}")
+        # None = use emb_init; else the weight on the previous task's embedding,
+        # so 1.0 == "copy" and 0.0 == "random" and it overrides emb_init.
+        self.emb_mix = None if emb_mix is None else float(emb_mix)
         dims = [state_dim, *hidden_dims, action_dim]
         shapes = []
         for d_in, d_out in zip(dims[:-1], dims[1:]):
@@ -112,7 +118,20 @@ class HnetPolicy(nn.Module):
         self.hnet.add_task(task_id, self.temb_std)
         emb = self.hnet.get_task_emb(task_id)
         emb.data = emb.data.to(next(iter(self.hnet.theta)).device)
-        if task_id > 0 and self.emb_init == "copy":
+        if task_id == 0:
+            return
+        if self.emb_mix is not None:
+            # alpha * e_prev + (1 - alpha) * e_random, renormalised by
+            # sqrt(alpha^2 + (1-alpha)^2) so the mix keeps the norm the two
+            # endpoints have.  Without that, alpha = 0.5 would shrink the
+            # embedding to 0.71x and confound "how warm the start is" with
+            # "how big the hypernet's input is" -- the hyperfan output init was
+            # scaled for temb_std, so the generated weights' scale depends on it.
+            a = self.emb_mix
+            with torch.no_grad():
+                mixed = a * self.hnet.get_task_emb(task_id - 1) + (1.0 - a) * emb
+                emb.copy_(mixed / ((a ** 2 + (1.0 - a) ** 2) ** 0.5))
+        elif self.emb_init == "copy":
             with torch.no_grad():
                 emb.copy_(self.hnet.get_task_emb(task_id - 1))
 
@@ -238,7 +257,16 @@ class HnetPolicyTrainer(PolicyTrainer):
         # of the protected span.  0 reproduces cl_c13 exactly.
         self._orth_lambda = float(getattr(hparams, "policy_ns_orth", 0.0) or 0.0)
         self._last_orth_pen = None
-        if mode == "nullspace" and self.policy.emb_init != "random":
+        if (mode == "nullspace" and self.policy.emb_mix is not None
+                and self.policy.emb_mix >= 0.99):
+            logging.getLogger(__name__).warning(
+                "policy_reg_mode=nullspace with emb_mix=%.3g: a fully copied "
+                "embedding lies inside the protected span, so free theta capacity "
+                "is ~0 and only the task embedding can move (cl_c9's frozen-theta "
+                "regime, which never learned a conflicting task).",
+                self.policy.emb_mix)
+        if (mode == "nullspace" and self.policy.emb_mix is None
+                and self.policy.emb_init != "random"):
             # A copied embedding leaves the new task zero free theta capacity.
             logging.getLogger(__name__).warning(
                 "policy_reg_mode=nullspace forces emb_init='random' (was %r): a "

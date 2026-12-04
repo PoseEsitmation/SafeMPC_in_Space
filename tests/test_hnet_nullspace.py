@@ -502,3 +502,115 @@ def test_penalty_is_only_applied_in_nullspace_mode():
     t.begin_task(0)
     assert t._bases is None
     assert t._last_orth_pen is None
+
+
+# ---------------------------------------------------------------------------
+# emb_mix (cl_c15): a continuous dial between copy and random embedding init
+# ---------------------------------------------------------------------------
+def _mixed(alpha, seed=0, te_dim=8):
+    torch.manual_seed(seed)
+    p = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                   te_dim=te_dim, emb_mix=alpha)
+    for t in range(2):
+        p.add_task(t)
+    return p
+
+
+def test_emb_mix_one_is_exactly_the_copy_init():
+    """alpha = 1 must reproduce the old behaviour bit for bit, not approximately."""
+    mix = _mixed(1.0)
+    torch.manual_seed(0)
+    cp = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                    te_dim=8, emb_init="copy")
+    for t in range(2):
+        cp.add_task(t)
+    assert torch.equal(mix.hnet.get_task_emb(1).detach(),
+                       cp.hnet.get_task_emb(1).detach())
+
+
+def test_emb_mix_zero_is_exactly_the_random_init():
+    mix = _mixed(0.0)
+    torch.manual_seed(0)
+    rnd = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                     te_dim=8, emb_init="random")
+    for t in range(2):
+        rnd.add_task(t)
+    assert torch.equal(mix.hnet.get_task_emb(1).detach(),
+                       rnd.hnet.get_task_emb(1).detach())
+
+
+def test_emb_mix_preserves_the_embedding_norm():
+    """alpha must change direction only: the hyperfan init is scaled for temb_std,
+    so an alpha-dependent norm would confound warm start with input magnitude."""
+    import statistics as st
+    norms = {}
+    for a in (0.0, 0.5, 1.0):
+        norms[a] = st.mean(float(_mixed(a, seed=s, te_dim=32).hnet
+                                 .get_task_emb(1).detach().norm())
+                           for s in range(40))
+    assert norms[0.5] == pytest.approx(norms[0.0], rel=0.15), norms
+    assert norms[0.5] == pytest.approx(norms[1.0], rel=0.15), norms
+
+
+def test_free_capacity_decreases_monotonically_with_emb_mix():
+    """The premise of the alpha sweep: alpha trades free theta capacity for warm start."""
+    import statistics as st
+    alphas = (0.0, 0.3, 0.5, 0.7, 0.9, 1.0)
+    frac = {}
+    for a in alphas:
+        vals = []
+        for s in range(5):
+            p = _mixed(a, seed=s)
+            vals.append(free_direction_fraction(p.hnet, build_nullspace_bases(p.hnet, [0]), 1))
+        frac[a] = st.mean(vals)
+    assert frac[0.0] > 0.5, f"random start should leave room: {frac}"
+    assert frac[1.0] < 0.01, f"full copy should leave none: {frac}"
+    ordered = [frac[a] for a in alphas]
+    assert ordered == sorted(ordered, reverse=True), f"not monotone: {frac}"
+
+
+def test_nullspace_does_not_overwrite_an_explicit_mix():
+    """The forced-random override must not silently cancel the experiment."""
+    from types import SimpleNamespace
+    from hypercrl.control.policy_hnet import HnetPolicyTrainer
+    pol = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                     te_dim=8, emb_mix=0.7)
+    hp = SimpleNamespace(device="cpu", policy_train_iters=5, policy_bs=8,
+                         policy_lr=1e-3, policy_reg_share=0.8,
+                         policy_reg_mode="nullspace", policy_hnet_beta=0.05)
+    HnetPolicyTrainer(pol, hp)
+    assert pol.emb_mix == 0.7, "nullspace clobbered the mix"
+
+
+def test_emb_mix_is_validated():
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError):
+            HnetPolicy(6, 3, n_tasks=2, hidden_dims=(32,), hnet_arch=(24,), emb_mix=bad)
+
+
+def test_mixed_embedding_still_retains_exactly_under_projection():
+    """alpha must not cost the property the method exists for."""
+    from types import SimpleNamespace
+    from torch.utils.data import TensorDataset
+    from hypercrl.control.policy_hnet import HnetPolicyTrainer
+    torch.manual_seed(0)
+    pol = HnetPolicy(6, 3, n_tasks=3, hidden_dims=(32, 32), hnet_arch=(24, 24),
+                     te_dim=8, emb_mix=0.7)
+    hp = SimpleNamespace(device="cpu", policy_train_iters=60, policy_bs=8,
+                         policy_lr=1e-3, policy_reg_share=0.8,
+                         policy_reg_mode="nullspace", policy_hnet_beta=0.05)
+    t = HnetPolicyTrainer(pol, hp)
+
+    def data(sign):
+        x = torch.randn(256, 6)
+        return TensorDataset(x, sign * x[:, :3], x)
+
+    t.begin_task(0)
+    ds, w = t._make_policy_train_set(data(+1.0), None, 0)
+    t.train(ds, sample_weights=w, task_id=0)
+    target0 = _gen(t.policy, 0)
+    t.begin_task(1)
+    ds, w = t._make_policy_train_set(data(-1.0), None, 1)
+    t.train(ds, sample_weights=w, task_id=1)
+    drift = sum(float(((a - b) ** 2).sum()) for a, b in zip(_gen(t.policy, 0), target0))
+    assert drift < 1e-6, f"mixed embedding broke retention: {drift:.3e}"

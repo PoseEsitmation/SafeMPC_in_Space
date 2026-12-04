@@ -35,6 +35,9 @@ ARMS = {
     # cl_c14 control: cl_c13's random embedding WITHOUT the projection, so the
     # plasticity gap can be attributed to one of the two changes, not both.
     "phnet_rand":   ["--policy-hnet", "--policy-emb-init", "random"],
+    # cl_c15: nullspace (exact retention) with a partially copied embedding, the
+    # only combination that could add a warm start to it.  Sweep --emb-mixes.
+    "phnet_ns_mix": ["--policy-hnet", "--policy-reg-mode", "nullspace"],
     "gnorm":        ["--reg-grad-mode", "norm"],     # ||g_reg|| = beta*||g_task||, one run per --grad-betas
     "gproj":        ["--reg-grad-mode", "project"],  # drop g_task's component against g_reg
 }
@@ -67,6 +70,11 @@ ap.add_argument("--phnet-betas", nargs="+", type=float, default=None,
                      "per (lr, beta). 0.05 (the default) learns every task but forgets "
                      "task 0 completely; the old share controller sat near 1000 and froze "
                      "the student. The useful range is in between")
+ap.add_argument("--emb-mixes", nargs="+", type=float, default=None,
+                help="phnet arms: weight on the previous task's embedding when a new "
+                     "task starts, one run each (1 = copy, 0 = random). cl_c14: copy "
+                     "gives plasticity and no retention, random gives both partially; "
+                     "alpha near 1 pins theta under nullspace (cl_c9's frozen regime)")
 ap.add_argument("--ns-orths", nargs="+", type=float, default=None,
                 help="phnet_ns arms: weights for the alignment penalty that keeps the "
                      "new task's head input out of the protected span, one run each. "
@@ -102,14 +110,15 @@ for arm in args.arms:
     if arm == "gnorm":
         variants += [(f"gnorm{b:g}", arm, ["--reg-grad-beta", f"{b:g}"]) for b in args.grad_betas]
     elif arm.startswith("phnet") and (args.phnet_lrs or args.phnet_betas
-                                      or args.ns_orths):
+                                      or args.ns_orths or args.emb_mixes):
         # One run per (lr, beta, orth); any axis may be left at its default.
         # The alignment penalty needs a protected span, so it only applies to
         # nullspace arms; crossing it into the others would just relabel copies.
         orths = (args.ns_orths or [None]) if "nullspace" in ARMS[arm] else [None]
-        for lr, b, o in itertools.product(args.phnet_lrs or [None],
-                                          args.phnet_betas or [None],
-                                          orths):
+        mixes = args.emb_mixes or [None]
+        for lr, b, o, m in itertools.product(args.phnet_lrs or [None],
+                                             args.phnet_betas or [None],
+                                             orths, mixes):
             label, extra = arm, []
             if lr is not None:
                 label += f"_lr{lr:g}"; extra += ["--policy-hnet-lr", f"{lr:g}"]
@@ -117,6 +126,8 @@ for arm in args.arms:
                 label += f"_b{b:g}";   extra += ["--policy-hnet-beta", f"{b:g}"]
             if o is not None:
                 label += f"_o{o:g}";   extra += ["--policy-ns-orth", f"{o:g}"]
+            if m is not None:
+                label += f"_m{m:g}";   extra += ["--policy-emb-mix", f"{m:g}"]
             variants.append((label, arm, extra))
     else:
         variants.append((arm, arm, []))
