@@ -750,11 +750,27 @@ def run(hparams):
         agent = SafeAgent(hparams, mnet, collector=collector, hnet=hnet)
 
         # Lightweight NN policy that imitates the MPC expert
+        cbf_embed = None
+        if getattr(hparams, "policy_cbf_embed", None):
+            from hypercrl.control.cbf_embed import CbfEmbedder
+            cbf_embed = CbfEmbedder(
+                hparams.policy_cbf_embed,
+                proj_dim=getattr(hparams, "policy_cbf_embed_dim", 16),
+                trainable=getattr(hparams, "policy_cbf_embed_train", False),
+            ).to(hparams.device)
+            print(f"[cbf-embed] {hparams.policy_cbf_embed} arch={cbf_embed.arch} "
+                  f"+{cbf_embed.width} obs cols "
+                  f"({'trainable' if cbf_embed.trainable else 'frozen'} projection)")
+            if cbf_embed.trainable and getattr(hparams, "policy_hnet", False):
+                print("[cbf-embed] WARNING: the hypernetwork optimiser covers theta "
+                      "and the task embedding only, so this projection will not "
+                      "actually train. Drop --policy-cbf-embed-train.")
         policy = PolicyNet(
             state_dim=hparams.state_dim,
             action_dim=hparams.control_dim,
             n_tasks=hparams.num_tasks if getattr(
                 hparams, "policy_replay", False) else 0,
+            cbf_embed=cbf_embed,
         ).to(hparams.device)
         policy_trainer = PolicyTrainer(policy, hparams)
         if getattr(hparams, "policy_hnet", False):
@@ -768,6 +784,7 @@ def run(hparams):
                 te_dim=hparams.policy_hnet_te_dim,
                 emb_init=getattr(hparams, "policy_emb_init", "copy"),
                 emb_mix=getattr(hparams, "policy_emb_mix", None),
+                cbf_embed=cbf_embed,
             ).to(hparams.device)
             policy_trainer = HnetPolicyTrainer(policy, hparams)
         policy_trainer._dagger_n_iter = getattr(hparams, "dagger_n_iter", 5)
@@ -901,7 +918,7 @@ def run(hparams):
                 if getattr(hparams, "policy_use_safety_loss", False):
                     if hparams.env == "half_cheetah_safe":
                         x_mu, x_std, a_mu, a_std = collector.norm(task_id)
-                        unwrapped = env.unwr``apped if hasattr(env, "unwrapped") else env
+                        unwrapped = env.unwrapped if hasattr(env, "unwrapped") else env
                         policy_trainer.cbf_fn = make_cheetah_cbf_fn(
                             unwrapped.keep_out_zones, x_mu, x_std, a_mu, a_std)
                     elif hparams.env.startswith("spaceEnv"):
@@ -1155,7 +1172,8 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
          policy_hnet=False, policy_reg_share=0.8, reg_grad_mode=None,
          reg_grad_beta=1.0, policy_hnet_lr=None, policy_reg_mode="fixed",
          policy_hnet_beta=None, policy_emb_init=None, policy_ns_orth=None,
-         policy_emb_mix=None):
+         policy_emb_mix=None, policy_cbf_embed=None,
+         policy_cbf_embed_dim=None, policy_cbf_embed_train=False):
     # Hyperparameters
     hparams = HP(env, seed, savepath, run_name=run_name)
     hparams.model = "hnet"
@@ -1196,6 +1214,12 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
         hparams.policy_emb_init = policy_emb_init
     if policy_emb_mix is not None:
         hparams.policy_emb_mix = policy_emb_mix
+    if policy_cbf_embed is not None:
+        hparams.policy_cbf_embed = policy_cbf_embed
+    if policy_cbf_embed_dim is not None:
+        hparams.policy_cbf_embed_dim = policy_cbf_embed_dim
+    if policy_cbf_embed_train:
+        hparams.policy_cbf_embed_train = True
     if policy_ns_orth is not None:
         hparams.policy_ns_orth = policy_ns_orth
     if no_hnet_reg:
@@ -1214,6 +1238,8 @@ def hnet(env, seed=None, savepath=None, play=False, render=False, device="cpu",
             if (getattr(hparams, "policy_emb_init", "copy") == "random"
                     and hparams.policy_reg_mode != "nullspace"):
                 hparams.cf_condition += "_randemb"   # the plasticity control arm
+            if getattr(hparams, "policy_cbf_embed", None):
+                hparams.cf_condition += "_cbfemb"
             if getattr(hparams, "policy_emb_mix", None) is not None:
                 hparams.cf_condition += f"_mix{hparams.policy_emb_mix:g}"
             if getattr(hparams, "policy_ns_orth", 0.0):

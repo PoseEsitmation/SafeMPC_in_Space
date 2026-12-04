@@ -184,6 +184,11 @@ def default_arg_policy(hparams):
     # 1 = copy, 0 = random.  cl_c14 found emb_init is its own stability-plasticity
     # knob, so this makes it continuous and usable together with nullspace.
     hparams.policy_emb_mix = None
+    # Frozen trained barrier (scripts/train_bert_cbf.py checkpoint) as extra
+    # policy observation.  None = off, i.e. every run up to cl_c14.
+    hparams.policy_cbf_embed = None
+    hparams.policy_cbf_embed_dim = 16
+    hparams.policy_cbf_embed_train = False
     # Weight on the null-space alignment penalty (0 = off, i.e. cl_c13).
     hparams.policy_ns_orth = 0.0
     hparams.policy_replay_n = 512

@@ -59,15 +59,21 @@ class PolicyNet(nn.Module):
         hidden_dims: tuple = (256, 256, 256, 256),
         dropout: float = 0.1,
         n_tasks: int = 0,
+        cbf_embed=None,
     ) -> None:
         super().__init__()
+
+        # Frozen trained barrier as extra observation (hypercrl.control.cbf_embed).
+        # It only informs the policy; the external QP filter is untouched.
+        self.cbf_embed = cbf_embed
+        cbf_w = cbf_embed.width if cbf_embed is not None else 0
 
         # n_tasks > 0 appends a one-hot task id to the input.  Needed when the
         # policy trains on several tasks at once (expert replay): a faulted
         # thruster needs a different action at the same state, so without the
         # task id the replayed tasks are averaged together.
         self.n_tasks = n_tasks
-        dims = [state_dim + n_tasks, *hidden_dims]
+        dims = [state_dim + cbf_w + n_tasks, *hidden_dims]
         layers: list[nn.Module] = []
         for in_d, out_d in zip(dims[:-1], dims[1:]):
             layers += [nn.Linear(in_d, out_d), nn.LayerNorm(out_d), nn.ReLU()]
@@ -79,6 +85,9 @@ class PolicyNet(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor, task_id=None) -> torch.Tensor:
+        # Barrier features come from the state alone, before the task one-hot.
+        if self.cbf_embed is not None:
+            x = torch.cat([x, self.cbf_embed(x)], dim=1)
         if self.n_tasks:
             if task_id is None:
                 raise ValueError("task-conditioned PolicyNet requires task_id")

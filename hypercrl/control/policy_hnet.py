@@ -67,8 +67,11 @@ class HnetPolicy(nn.Module):
                  hidden_dims: tuple = (256, 256, 256, 256),
                  hnet_arch: tuple = (128, 128), te_dim: int = 10,
                  temb_std: float = 1.0, emb_init: str = "copy",
-                 emb_mix: float = None) -> None:
+                 emb_mix: float = None, cbf_embed=None) -> None:
         super().__init__()
+        # Frozen trained barrier as extra observation; widens the generated
+        # MLP's input layer, so it must be set before target_shapes are built.
+        self.cbf_embed = cbf_embed
         self.n_tasks = n_tasks
         self.action_dim = action_dim
         self.temb_std = temb_std
@@ -80,7 +83,8 @@ class HnetPolicy(nn.Module):
         # None = use emb_init; else the weight on the previous task's embedding,
         # so 1.0 == "copy" and 0.0 == "random" and it overrides emb_init.
         self.emb_mix = None if emb_mix is None else float(emb_mix)
-        dims = [state_dim, *hidden_dims, action_dim]
+        cbf_w = cbf_embed.width if cbf_embed is not None else 0
+        dims = [state_dim + cbf_w, *hidden_dims, action_dim]
         shapes = []
         for d_in, d_out in zip(dims[:-1], dims[1:]):
             shapes += [[d_out, d_in], [d_out]]
@@ -143,6 +147,8 @@ class HnetPolicy(nn.Module):
     def forward(self, x: torch.Tensor, task_id=None) -> torch.Tensor:
         if task_id is None:
             raise ValueError("HnetPolicy requires task_id")
+        if self.cbf_embed is not None:
+            x = torch.cat([x, self.cbf_embed(x)], dim=1)
         if torch.is_tensor(task_id) and task_id.dim() == 2:   # one-hot rows
             ids = task_id.argmax(dim=1)
             tasks = ids.unique().tolist()

@@ -71,6 +71,9 @@ def run_hnet(args):
         policy_hnet_beta=getattr(args, 'policy_hnet_beta', None),
         policy_emb_init=getattr(args, 'policy_emb_init', None),
         policy_emb_mix=getattr(args, 'policy_emb_mix', None),
+        policy_cbf_embed=getattr(args, 'policy_cbf_embed', None),
+        policy_cbf_embed_dim=getattr(args, 'policy_cbf_embed_dim', None),
+        policy_cbf_embed_train=getattr(args, 'policy_cbf_embed_train', False),
         policy_ns_orth=getattr(args, 'policy_ns_orth', None),
         reg_grad_mode=getattr(args, 'reg_grad_mode', None),
         reg_grad_beta=getattr(args, 'reg_grad_beta', 1.0),
@@ -268,6 +271,12 @@ def main():
     run_parser.add_argument("--policy-emb-init", choices=["copy", "random"], default=None,
                              dest="policy_emb_init",
                              help="With --policy-hnet: a new task's embedding starts as a copy of the previous task's (copy, default) or freshly random. nullspace mode forces random, so this is the flag that makes the cl_c13-vs-cl_c12 plasticity comparison controlled")
+    run_parser.add_argument("--policy-cbf-embed", default=None, dest="policy_cbf_embed",
+                             help="Path to a trained barrier checkpoint (scripts/train_bert_cbf.py, e.g. runs/bert_cbf/bert_pre/cbf.pt). Its pooled representation plus h(x) are appended to the policy's observation, frozen. Use the LEARNED barrier only: the analytic one holds env.B and would leak the actuator matrix the policy must learn")
+    run_parser.add_argument("--policy-cbf-embed-dim", type=int, default=None, dest="policy_cbf_embed_dim",
+                             help="Width of the pooled-representation projection (default 16); total appended width is this + 1 for h(x)")
+    run_parser.add_argument("--policy-cbf-embed-train", action="store_true", dest="policy_cbf_embed_train",
+                             help="Train the projection. Breaks exact retention: it is one tensor shared by all tasks, so earlier tasks' inputs shift even though null-space keeps their generated weights exact. Not wired into the hypernetwork optimiser")
     run_parser.add_argument("--policy-emb-mix", type=float, default=None, dest="policy_emb_mix",
                              help="With --policy-hnet: new task's embedding = alpha*previous + (1-alpha)*random, renormalised; overrides --policy-emb-init (1 = copy, 0 = random). cl_c14 showed copy gives plasticity and random gives retention, so this is the dial between them, usable with nullspace for exact retention plus a warm start")
     run_parser.add_argument("--policy-ns-orth", type=float, default=None, dest="policy_ns_orth",

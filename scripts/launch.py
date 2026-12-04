@@ -38,6 +38,12 @@ ARMS = {
     # cl_c15: nullspace (exact retention) with a partially copied embedding, the
     # only combination that could add a warm start to it.  Sweep --emb-mixes.
     "phnet_ns_mix": ["--policy-hnet", "--policy-reg-mode", "nullspace"],
+    # bert2: null-space, plus the frozen learned barrier as extra observation.
+    "phnet_ns_cbf": ["--policy-hnet", "--policy-reg-mode", "nullspace",
+                     "--policy-cbf-embed", "runs/bert_cbf/bert_pre/cbf.pt"],
+    # Same observation without the projection -- separates features from method.
+    "phnet_cbf":    ["--policy-hnet", "--policy-emb-init", "random",
+                     "--policy-cbf-embed", "runs/bert_cbf/bert_pre/cbf.pt"],
     "gnorm":        ["--reg-grad-mode", "norm"],     # ||g_reg|| = beta*||g_task||, one run per --grad-betas
     "gproj":        ["--reg-grad-mode", "project"],  # drop g_task's component against g_reg
 }
